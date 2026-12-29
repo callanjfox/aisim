@@ -1017,6 +1017,8 @@ def _worker_engine_args(
         payload["long_prefill_token_threshold"] = worker.scheduler.long_prefill_token_threshold
     if worker.scheduler.long_prefill_token_threshold_adaptive:
         payload["long_prefill_token_threshold_adaptive"] = True
+    if worker.scheduler.decode_queue_holds_kv:
+        payload["decode_queue_holds_kv"] = True
     if worker.scheduler.async_scheduling is not None:
         payload["async_scheduling"] = worker.scheduler.async_scheduling
     if worker.scheduler.launch is not None:

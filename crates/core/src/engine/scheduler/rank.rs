@@ -678,6 +678,7 @@ fn core_args(config: &EngineConfig, timing: Arc<dyn TimingModel>) -> MockEngineA
         enable_chunked_prefill: config.enable_chunked_prefill,
         long_prefill_token_threshold: config.long_prefill_token_threshold,
         long_prefill_token_threshold_adaptive: config.long_prefill_token_threshold_adaptive,
+        decode_queue_holds_kv: config.decode_queue_holds_kv,
         speedup_ratio: config.speedup_ratio,
         decode_speedup_ratio: config.decode_speedup_ratio,
         pipeline_fill_passes: config.pipeline_fill_passes,

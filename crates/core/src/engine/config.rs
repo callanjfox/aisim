@@ -1388,6 +1388,11 @@ pub struct EngineConfig {
     /// Only with a nonzero threshold.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub long_prefill_token_threshold_adaptive: bool,
+    /// vLLM P/D decode only: a handed-off request takes its KV when it arrives, also while
+    /// `max_num_seqs` requests are running, and waits in the engine's queue holding it, as vLLM
+    /// does. Off (default), it takes its KV only once fewer than `max_num_seqs` are running.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub decode_queue_holds_kv: bool,
     /// Divisor applied to modeled prefill and decode latency.
     #[serde(default = "default_one")]
     pub speedup_ratio: f64,
@@ -1523,6 +1528,8 @@ struct EngineConfigWire {
     long_prefill_token_threshold: usize,
     #[serde(default)]
     long_prefill_token_threshold_adaptive: bool,
+    #[serde(default)]
+    decode_queue_holds_kv: bool,
     #[serde(default = "default_one")]
     speedup_ratio: f64,
     #[serde(default = "default_one")]
@@ -1619,6 +1626,7 @@ impl<'de> Deserialize<'de> for EngineConfig {
             enable_chunked_prefill: wire.enable_chunked_prefill,
             long_prefill_token_threshold: wire.long_prefill_token_threshold,
             long_prefill_token_threshold_adaptive: wire.long_prefill_token_threshold_adaptive,
+            decode_queue_holds_kv: wire.decode_queue_holds_kv,
             speedup_ratio: wire.speedup_ratio,
             decode_speedup_ratio: wire.decode_speedup_ratio,
             wait_power_w: wire.wait_power_w,
@@ -1674,6 +1682,7 @@ impl Default for EngineConfig {
             enable_chunked_prefill: true,
             long_prefill_token_threshold: 0,
             long_prefill_token_threshold_adaptive: false,
+            decode_queue_holds_kv: false,
             speedup_ratio: 1.0,
             decode_speedup_ratio: 1.0,
             wait_power_w: None,
@@ -2070,6 +2079,11 @@ impl EngineConfig {
                 self.long_prefill_token_threshold
             );
         }
+        ensure!(
+            !self.decode_queue_holds_kv
+                || (self.backend == Backend::Vllm && self.worker_type == WorkerType::Decode),
+            "decode_queue_holds_kv is supported only for backend=vllm decode workers"
+        );
         ensure!(
             self.backend == Backend::Sglang || self.prefill_decode_interval == 0,
             "prefill_decode_interval is supported only for backend=sglang"
@@ -4385,6 +4399,40 @@ mod tests {
                 .to_string()
                 .contains("cannot be greater than the max_model_len (1024)")
         );
+    }
+
+    #[test]
+    fn a_decode_queue_that_holds_kv_defaults_off_and_validates() {
+        let config =
+            |value: serde_json::Value| -> EngineConfig { serde_json::from_value(value).unwrap() };
+        let off = config(serde_json::json!({ "backend": "vllm" }));
+        assert!(!off.decode_queue_holds_kv);
+        // Off, the field is not written: serialized configs keep their bytes.
+        let encoded = serde_json::to_value(&off).unwrap();
+        assert!(encoded.get("decode_queue_holds_kv").is_none());
+        for (backend, role, works) in [
+            ("vllm", "decode", true),
+            ("vllm", "prefill", false),
+            ("vllm", "aggregated", false),
+            ("sglang", "decode", false),
+        ] {
+            let on = config(serde_json::json!({
+                "backend": backend, "worker_type": role, "decode_queue_holds_kv": true,
+            }));
+            let result = on.validate();
+            if works {
+                result.unwrap();
+                let encoded = serde_json::to_string(&on).unwrap();
+                let decoded: EngineConfig = serde_json::from_str(&encoded).unwrap();
+                assert!(decoded.decode_queue_holds_kv);
+            } else {
+                let error = result.unwrap_err().to_string();
+                assert!(
+                    error.contains("vllm decode workers"),
+                    "{backend} {role}: {error}"
+                );
+            }
+        }
     }
 
     #[test]

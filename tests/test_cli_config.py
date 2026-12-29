@@ -526,6 +526,17 @@ def test_prediction_long_prefill_threshold_defaults_off_and_validates() -> None:
         CorePredictionConfig.model_validate({"engine": engine})
 
 
+def test_prediction_decode_queue_holds_kv_is_for_disaggregated_decode() -> None:
+    engine = _engine()
+    config = CorePredictionConfig.model_validate({"engine": engine})
+    assert config.engine.workers.aggregated is not None
+    assert config.engine.workers.aggregated.scheduler.decode_queue_holds_kv is False
+
+    engine["workers"]["aggregated"] = {"scheduler": {"decode_queue_holds_kv": True}}
+    with pytest.raises(ValidationError, match="only for the disaggregated decode role"):
+        CorePredictionConfig.model_validate({"engine": engine})
+
+
 def test_prediction_rejects_nonpositive_prefill_schedule_interval() -> None:
     engine = _engine()
     engine["workers"]["aggregated"] = {"scheduler": {"prefill_schedule_interval": 0}}

@@ -1645,10 +1645,33 @@ impl VllmCore {
         &mut self,
         mutation_now_ms: Option<f64>,
     ) -> Vec<SchedulerLifecycleEvent> {
+        if !self.args.decode_queue_holds_kv {
+            return self.retry_one_pending_destination_at(mutation_now_ms, true);
+        }
+        // As vLLM P/D does, a handed-off request
+        // takes its decode KV (and starts its pull) while it waits for a
+        // running slot, so reserve every pending destination that fits in
+        // KV, in FCFS order. max_num_seqs still caps the running set at
+        // the engine's admission from its waiting queue.
+        let mut events = Vec::new();
+        loop {
+            let reserved = self.retry_one_pending_destination_at(mutation_now_ms, false);
+            if reserved.is_empty() {
+                return events;
+            }
+            events.extend(reserved);
+        }
+    }
+
+    fn retry_one_pending_destination_at(
+        &mut self,
+        mutation_now_ms: Option<f64>,
+        gate_on_running: bool,
+    ) -> Vec<SchedulerLifecycleEvent> {
         self.destination_retry_ready = false;
         let generation = self.capacity_generation;
         let max_num_running = self.args.max_num_seqs.unwrap_or(usize::MAX);
-        if self.state.running_members.len() >= max_num_running {
+        if gate_on_running && self.state.running_members.len() >= max_num_running {
             self.pending_destinations.mark_front_attempted(generation);
             return Vec::new();
         }

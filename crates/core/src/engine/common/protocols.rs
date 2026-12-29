@@ -230,6 +230,9 @@ pub(crate) struct MockEngineArgs {
     /// vLLM `--long-prefill-token-threshold-adaptive`.
     #[builder(default = "false")]
     pub long_prefill_token_threshold_adaptive: bool,
+    /// See `EngineConfig::decode_queue_holds_kv`.
+    #[builder(default = "false")]
+    pub decode_queue_holds_kv: bool,
     #[builder(default = "1.0")]
     pub speedup_ratio: f64,
     #[builder(default = "1.0")]

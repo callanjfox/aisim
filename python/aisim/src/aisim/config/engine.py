@@ -178,6 +178,14 @@ class SchedulerPredictionConfig(StrictModel):
             "by the running plus waiting requests. Requires a nonzero long_prefill_token_threshold."
         ),
     )
+    decode_queue_holds_kv: StrictBool = Field(
+        default=False,
+        description=(
+            "vLLM disaggregated decode only: a handed-off request takes its KV when it arrives, also while "
+            "max_sequences requests are running, and waits in the queue holding it, as vLLM does. Off, it takes its "
+            "KV only once fewer are running."
+        ),
+    )
     prefill_decode_interval: NonNegativeInt = Field(
         default=0,
         description=(
@@ -1908,6 +1916,7 @@ def _validate_prediction_scheduler_backend(engine: EnginePredictionConfig) -> No
             ("prefill_schedule_interval", "vllm", 1),
             ("long_prefill_token_threshold", "vllm", 0),
             ("long_prefill_token_threshold_adaptive", "vllm", False),
+            ("decode_queue_holds_kv", "vllm", False),
             ("prefill_decode_interval", "sglang", 0),
             ("scheduler_select_time_ms", "sglang", 0.0),
             ("async_scheduling", "vllm", None),
@@ -1927,6 +1936,10 @@ def _validate_prediction_scheduler_backend(engine: EnginePredictionConfig) -> No
             and worker.host_loop
         ):
             raise ValueError(f"workers.{role}.scheduler.scheduler_select_time_ms requires host_loop=false")
+        if worker.scheduler.decode_queue_holds_kv and (role != "decode" or engine.mode != "disaggregated"):
+            raise ValueError(
+                f"workers.{role}.scheduler.decode_queue_holds_kv is supported only for the disaggregated decode role"
+            )
         if worker.scheduler.load_balance_method != "round_robin" and (
             role != "decode" or engine.mode != "disaggregated"
         ):

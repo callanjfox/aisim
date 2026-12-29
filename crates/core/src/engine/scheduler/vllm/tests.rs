@@ -1937,6 +1937,96 @@ mod destination_lifecycle {
         assert!(source.is_drained());
     }
 
+    /// A decode worker at `max_num_seqs` running. With the default gate a
+    /// new handoff waits unreserved (no KV); with `decode_queue_holds_kv` every
+    /// handoff that fits reserves its KV at once, as vLLM P/D does, and
+    /// still runs only in FCFS order below `max_num_seqs`.
+    #[rstest]
+    fn decode_queue_at_max_num_seqs(#[values(false, true)] holds_kv: bool) {
+        let mut core = VllmCore::new(
+            MockEngineArgs::builder()
+                .block_size(4)
+                .num_gpu_blocks(64)
+                .max_num_batched_tokens(Some(64))
+                .max_num_seqs(Some(1))
+                .enable_chunked_prefill(true)
+                .enable_prefix_caching(true)
+                .worker_type(WorkerType::Decode)
+                .decode_queue_holds_kv(holds_kv)
+                .speedup_ratio(0.0)
+                .build()
+                .unwrap(),
+        );
+        let ids = (0..3_u128)
+            .map(|i| {
+                (
+                    HandoffId::from(Uuid::from_u128(33_000 + i * 2)),
+                    Uuid::from_u128(33_001 + i * 2),
+                )
+            })
+            .collect::<Vec<_>>();
+        // The first takes the only running slot.
+        assert!(reserve_destination(&mut core, ids[0].0, ids[0].1, &[1; 8], 4).is_some());
+        core.apply_command(SchedulerCommand::ActivateDestination {
+            handoff_id: ids[0].0,
+        })
+        .unwrap();
+        let first = execute(&mut core, 0.0);
+        assert_eq!(
+            first.admissions.iter().map(|a| a.uuid).collect::<Vec<_>>(),
+            [ids[0].1]
+        );
+        let mut now_ms = first.end_ms;
+        assert_eq!(core.mocker_metrics().running_requests, 1);
+        let blocks_running = core.kv_manager.num_active_blocks();
+        // Two more arrive while it runs.
+        let reserved = ids[1..]
+            .iter()
+            .zip(2_u32..)
+            .map(|(&(handoff, request), token)| {
+                reserve_destination(&mut core, handoff, request, &[token; 8], 2).is_some()
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(reserved, [holds_kv, holds_kv]);
+        assert_eq!(
+            core.kv_manager.num_active_blocks() > blocks_running,
+            holds_kv
+        );
+        assert_eq!(core.mocker_metrics().waiting_requests, 2);
+        // Drive to the end: activate each handoff once reserved; never more than
+        // one running; admissions in arrival order.
+        let mut admitted = Vec::new();
+        let mut activated = vec![false; ids.len()];
+        activated[0] = true;
+        for _ in 0..64 {
+            for (index, &(handoff, _)) in ids.iter().enumerate() {
+                if !activated[index]
+                    && core.destination_is_held(handoff)
+                    && core
+                        .apply_command(SchedulerCommand::ActivateDestination {
+                            handoff_id: handoff,
+                        })
+                        .unwrap()
+                        == SchedulerCommandResult::Applied
+                {
+                    activated[index] = true;
+                }
+            }
+            let pass = execute(&mut core, now_ms);
+            now_ms = pass.end_ms;
+            assert!(core.mocker_metrics().running_requests <= 1);
+            admitted.extend(pass.admissions.iter().map(|a| a.uuid));
+            if !holds_kv {
+                // Per the default gate, a pass completion retries the head.
+                core.retry_pending_destinations();
+            }
+            if core.is_empty() && activated.iter().all(|a| *a) {
+                break;
+            }
+        }
+        assert_eq!(admitted, [ids[1].1, ids[2].1]);
+    }
+
     #[test]
     fn destination_lifecycle_is_counted_once_as_queued_decode() {
         let args = MockEngineArgs::builder()
