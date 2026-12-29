@@ -679,6 +679,7 @@ fn core_args(config: &EngineConfig, timing: Arc<dyn TimingModel>) -> MockEngineA
         long_prefill_token_threshold: config.long_prefill_token_threshold,
         long_prefill_token_threshold_adaptive: config.long_prefill_token_threshold_adaptive,
         decode_queue_holds_kv: config.decode_queue_holds_kv,
+        pass_request_detail: config.pass_request_detail,
         speedup_ratio: config.speedup_ratio,
         decode_speedup_ratio: config.decode_speedup_ratio,
         pipeline_fill_passes: config.pipeline_fill_passes,
@@ -957,6 +958,7 @@ fn map_fpm(fpm: crate::engine::common::protocols::ForwardPassSnapshot) -> Forwar
         sum_queued_decode_kv_tokens: fpm.sum_queued_decode_kv_tokens,
         var_queued_decode_kv_tokens: fpm.var_queued_decode_kv_tokens,
         duration_ms: fpm.wall_time_secs * 1_000.0,
+        detail: fpm.detail,
     }
 }
 

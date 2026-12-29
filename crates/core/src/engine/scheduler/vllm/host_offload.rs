@@ -347,6 +347,15 @@ impl VllmHostRequestState {
         }
     }
 
+    /// The prefix blocks a G2 load in flight (or awaiting admission) brings;
+    /// `None` when no load is pending.
+    pub(super) fn loading_blocks(&self) -> Option<usize> {
+        match &self.load {
+            Some(LoadState::Loading(load)) => Some(load.loaded_prefix_blocks),
+            _ => None,
+        }
+    }
+
     pub(super) fn reserved_blocks(&self) -> usize {
         match &self.load {
             Some(LoadState::Loading(load)) => load.loaded_prefix_blocks,

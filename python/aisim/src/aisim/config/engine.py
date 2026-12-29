@@ -186,6 +186,13 @@ class SchedulerPredictionConfig(StrictModel):
             "KV only once fewer are running."
         ),
     )
+    pass_request_detail: StrictBool = Field(
+        default=False,
+        description=(
+            "vLLM only: each pass also reports the prompt tokens of each request in it and the KV loads from the host "
+            "tier that requests wait for. It changes no scheduling."
+        ),
+    )
     prefill_decode_interval: NonNegativeInt = Field(
         default=0,
         description=(
@@ -1917,6 +1924,7 @@ def _validate_prediction_scheduler_backend(engine: EnginePredictionConfig) -> No
             ("long_prefill_token_threshold", "vllm", 0),
             ("long_prefill_token_threshold_adaptive", "vllm", False),
             ("decode_queue_holds_kv", "vllm", False),
+            ("pass_request_detail", "vllm", False),
             ("prefill_decode_interval", "sglang", 0),
             ("scheduler_select_time_ms", "sglang", 0.0),
             ("async_scheduling", "vllm", None),

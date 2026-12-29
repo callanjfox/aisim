@@ -108,6 +108,7 @@ pub(crate) fn normalize_trace_requests(
     Ok(requests.into())
 }
 
+pub use crate::engine::{FpmDetail, FpmKvLoad, FpmRequestTokens};
 pub use crate::engine::{HandoffId, HandoffTransferTiming};
 pub use artifact::{
     ReplayArtifactHostOffloadEvent, ReplayArtifactHostOffloadEventData,

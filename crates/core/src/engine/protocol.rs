@@ -414,6 +414,44 @@ pub struct Metrics {
     pub sglang_cache_total_tokens: u64,
 }
 
+/// One request's KV load from the host tier (G2), as Dynamo's forward-pass
+/// metrics `kv_load_waits.loads` report it. Times are seconds on the replay clock, at pass
+/// decision resolution: a load is seen starting at the decision that issued it and finishing at
+/// the first decision after it completed.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct FpmKvLoad {
+    pub request_id: String,
+    /// Tokens the load brings into G1.
+    pub tokens: u64,
+    pub start_s: f64,
+    /// `None` while the load is still in flight.
+    pub finish_s: Option<f64>,
+}
+
+/// One request's prefill work in a pass (Dynamo FPM `request_progress`).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct FpmRequestTokens {
+    pub request_id: String,
+    /// Prompt tokens computed for the request in this pass.
+    pub tokens: u64,
+    /// Tokens already in KV before the pass (cached prefix and earlier chunks).
+    pub computed_before: u64,
+}
+
+/// The per-pass detail behind Dynamo's optional forward-pass fields. Present
+/// only with `EngineConfig::pass_request_detail`; absent, every pass is as before.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct FpmDetail {
+    /// Requests waiting for a KV load after the decision that formed this pass.
+    pub kv_load_requests: u32,
+    /// Tokens those loads bring.
+    pub kv_load_tokens: u64,
+    /// Loads that started or finished at this pass's decision.
+    pub kv_loads: Vec<FpmKvLoad>,
+    /// Requests with prompt tokens computed in this pass, with their tokens.
+    pub requests: Vec<FpmRequestTokens>,
+}
+
 /// Per-pass scheduling statistics.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct ForwardPassMetrics {
@@ -431,6 +469,8 @@ pub struct ForwardPassMetrics {
     pub sum_queued_decode_kv_tokens: u64,
     pub var_queued_decode_kv_tokens: f64,
     pub duration_ms: f64,
+    /// Per-request detail; `EngineConfig::pass_request_detail` only.
+    pub detail: Option<Box<FpmDetail>>,
 }
 
 /// Effects of a scheduler command.

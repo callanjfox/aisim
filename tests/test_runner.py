@@ -1648,6 +1648,7 @@ engine:
     [
         ("vllm", "prefill_schedule_interval", 4),
         ("vllm", "long_prefill_token_threshold", 2048),
+        ("vllm", "pass_request_detail", True),
         ("sglang", "prefill_decode_interval", 20),
         ("vllm", "async_scheduling", False),
     ],

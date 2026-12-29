@@ -61,9 +61,9 @@ use crate::engine::scheduler::{
 };
 use crate::engine::trace::TraceCollector;
 use crate::engine::{
-    CacheTierAttribution, DecodeAcceptance, DecodeWork, G2Scope, HandoffId, IterationMs,
-    KvHintSource, PassLaunchConfig, PrefillTotals, PrefillWork, PressureEvent, PressureKind,
-    PressureState, RankWork,
+    CacheTierAttribution, DecodeAcceptance, DecodeWork, FpmDetail, FpmKvLoad, FpmRequestTokens,
+    G2Scope, HandoffId, IterationMs, KvHintSource, PassLaunchConfig, PrefillTotals, PrefillWork,
+    PressureEvent, PressureKind, PressureState, RankWork,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -186,6 +186,13 @@ pub(crate) struct SchedulerState {
 
 pub(super) struct PreemptedRequest {
     uuid: Uuid,
+}
+
+/// Loads seen in flight at earlier pass decisions: start (replay seconds)
+/// and tokens, by request.
+#[derive(Default)]
+struct FpmDetailTracker {
+    loading: std::collections::HashMap<Uuid, (f64, u64)>,
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -739,6 +746,9 @@ pub(crate) struct VllmCore {
     /// tokens; 0 when off (see `long_prefill_cap`).
     pass_long_prefill_cap: usize,
     passes_executed: u64,
+    /// Per-pass FPM detail (`pass_request_detail`); `None` = off, every
+    /// snapshot as before.
+    fpm_detail: Option<FpmDetailTracker>,
     belady_oracle: Option<BeladyOracle>,
     /// With async scheduling, the boundary that completed the latest pass
     /// that ran work: attention-DP ranks complete a pass together, at the end
@@ -1190,6 +1200,7 @@ impl VllmCore {
             } else {
                 None
             };
+        let fpm_detail = args.pass_request_detail.then(FpmDetailTracker::default);
         let native_mtp_depth =
             uniform_mtp_depth.filter(|_| args.worker_type == WorkerType::Aggregated);
         let mtp_restore_keeps_loaded_prefix = native_mtp_depth.is_some()
@@ -1225,6 +1236,7 @@ impl VllmCore {
             prefill_capacity_bound: false,
             pass_long_prefill_cap: 0,
             passes_executed: 0,
+            fpm_detail,
             last_pass_end_ms: None,
             pass_ran_work: false,
             finished_in_flight: Vec::new(),
@@ -3880,7 +3892,12 @@ impl VllmCore {
 
         // The wall time is the forward's duration, set when it is priced. An
         // empty step runs no forward, and Dynamo's vLLM recorder skips it.
-        let fpm = (!decide_again).then(|| self.compute_fpm(&scheduled, 0.0));
+        let mut fpm = (!decide_again).then(|| self.compute_fpm(&scheduled, 0.0));
+        if let Some(fpm) = fpm.as_mut()
+            && self.fpm_detail.is_some()
+        {
+            fpm.detail = Some(Box::new(self.fpm_detail_at(&scheduled, now_ms)));
+        }
         // Speculative lookahead reservation may retract decode candidates after
         // scheduling. Keep already executed prefill, but only count surviving
         // decode work that actually produced an output token.
@@ -4255,6 +4272,84 @@ impl VllmCore {
             &self.reference_queued_fpm(),
         );
         snapshot
+    }
+
+    /// The pass's KV-load waits and per-request prefill tokens, for Dynamo's
+    /// optional forward-pass fields. A request waits for a KV load while it is a connector
+    /// waiter with a G2 load in flight or awaiting admission. Load start and finish are taken at
+    /// pass decisions (`now_ms`): a load is seen starting at the decision that issued it and
+    /// finishing at the first decision after it completed.
+    fn fpm_detail_at(
+        &mut self,
+        scheduled: &FxHashMap<Uuid, ScheduledWork>,
+        now_ms: f64,
+    ) -> FpmDetail {
+        let block_size = self.args.block_size as u64;
+        let now_s = now_ms / 1_000.0;
+        let mut loading: Vec<(Uuid, u64)> = self
+            .state
+            .connector_waiting_members
+            .iter()
+            .filter_map(|uuid| {
+                let blocks = self
+                    .state
+                    .requests
+                    .get(uuid)?
+                    .host_offload
+                    .as_deref()?
+                    .loading_blocks()?;
+                Some((*uuid, blocks as u64 * block_size))
+            })
+            .collect();
+        loading.sort_unstable_by_key(|(uuid, _)| *uuid);
+        let tracker = self
+            .fpm_detail
+            .as_mut()
+            .expect("fpm_detail_at runs only with the detail on");
+        let mut kv_loads = Vec::new();
+        let mut finished: Vec<Uuid> = tracker
+            .loading
+            .keys()
+            .filter(|uuid| loading.binary_search_by_key(*uuid, |(u, _)| *u).is_err())
+            .copied()
+            .collect();
+        finished.sort_unstable();
+        for uuid in finished {
+            let (start_s, tokens) = tracker.loading.remove(&uuid).expect("listed above");
+            kv_loads.push(FpmKvLoad {
+                request_id: uuid.to_string(),
+                tokens,
+                start_s,
+                finish_s: Some(now_s),
+            });
+        }
+        for &(uuid, tokens) in &loading {
+            if let std::collections::hash_map::Entry::Vacant(entry) = tracker.loading.entry(uuid) {
+                entry.insert((now_s, tokens));
+                kv_loads.push(FpmKvLoad {
+                    request_id: uuid.to_string(),
+                    tokens,
+                    start_s: now_s,
+                    finish_s: None,
+                });
+            }
+        }
+        let mut requests: Vec<FpmRequestTokens> = scheduled
+            .iter()
+            .filter(|(_, work)| work.prompt_tokens > 0)
+            .map(|(uuid, work)| FpmRequestTokens {
+                request_id: uuid.to_string(),
+                tokens: work.total_tokens as u64,
+                computed_before: work.prefix_tokens as u64,
+            })
+            .collect();
+        requests.sort_unstable_by(|a, b| a.request_id.cmp(&b.request_id));
+        FpmDetail {
+            kv_load_requests: loading.len() as u32,
+            kv_load_tokens: loading.iter().map(|(_, tokens)| tokens).sum(),
+            kv_loads,
+            requests,
+        }
     }
 
     /// Whether MTP applies vLLM's EAGLE trailing prefix-cache block drop

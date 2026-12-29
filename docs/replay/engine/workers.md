@@ -59,6 +59,7 @@ engine:
 | `workers.<role>.scheduler.long_prefill_token_threshold` | `0` | predict only | vLLM only. See [vLLM long prefill threshold](#vllm-long-prefill-threshold). |
 | `workers.<role>.scheduler.long_prefill_token_threshold_adaptive` | `false` | predict only | vLLM only. See [vLLM long prefill threshold](#vllm-long-prefill-threshold). |
 | `workers.decode.scheduler.decode_queue_holds_kv` | `false` | predict only | vLLM PD decode only. `true`: a handed-off request takes its KV when it arrives, also while `max_sequences` requests are running, and waits in the queue holding it, as vLLM does. `false`: it takes its KV only once fewer are running. |
+| `workers.<role>.scheduler.pass_request_detail` | `false` | predict only | vLLM only. Each pass also reports the prompt tokens of each request in it and the KV loads from the host tier that requests wait for. It changes no scheduling. |
 | `workers.<role>.scheduler.prefill_decode_interval` | `0` | predict only | SGLang only. See [SGLang prefill/decode interval](#sglang-prefilldecode-interval). |
 | `workers.<role>.scheduler.scheduler_select_time_ms` | `0` | predict only | A positive cost requires the built-in engine, `backend: sglang`, `host_loop: false`, and no AFD on the worker. See [SGLang batch-selection cost](#sglang-batch-selection-cost). |
 | `workers.decode.scheduler.load_balance_method` | `round_robin` | predict only | SGLang PD decode only (`--load-balance-method`). `total_tokens` places a request on the attention-DP rank with the smallest scheduler token budget; `round_robin` takes ranks in turn. |

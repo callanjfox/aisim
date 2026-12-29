@@ -74,6 +74,8 @@ pub(crate) struct ForwardPassSnapshot {
     pub sum_queued_decode_kv_tokens: u64,
     pub var_queued_decode_kv_tokens: f64,
     pub wall_time_secs: f64,
+    /// Per-request detail; `EngineConfig::pass_request_detail` only.
+    pub detail: Option<Box<crate::engine::FpmDetail>>,
 }
 
 /// Internal request shape consumed by the moved schedulers.
@@ -233,6 +235,9 @@ pub(crate) struct MockEngineArgs {
     /// See `EngineConfig::decode_queue_holds_kv`.
     #[builder(default = "false")]
     pub decode_queue_holds_kv: bool,
+    /// See `EngineConfig::pass_request_detail`.
+    #[builder(default = "false")]
+    pub pass_request_detail: bool,
     #[builder(default = "1.0")]
     pub speedup_ratio: f64,
     #[builder(default = "1.0")]

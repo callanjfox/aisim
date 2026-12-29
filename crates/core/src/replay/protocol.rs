@@ -302,4 +302,7 @@ pub struct ForwardPassSnapshot {
     pub sum_queued_decode_kv_tokens: u64,
     pub var_queued_decode_kv_tokens: f64,
     pub wall_time_secs: f64,
+    /// Per-pass KV-load waits and per-request prefill tokens
+    /// (`EngineConfig::pass_request_detail` only).
+    pub detail: Option<Box<crate::engine::FpmDetail>>,
 }

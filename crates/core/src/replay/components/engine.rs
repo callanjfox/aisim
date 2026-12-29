@@ -1541,6 +1541,7 @@ fn native_fpm(dp_rank: u32, fpm: ForwardPassMetrics) -> ForwardPassSnapshot {
         sum_queued_decode_kv_tokens: fpm.sum_queued_decode_kv_tokens,
         var_queued_decode_kv_tokens: fpm.var_queued_decode_kv_tokens,
         wall_time_secs: fpm.duration_ms / 1_000.0,
+        detail: fpm.detail,
     }
 }
 

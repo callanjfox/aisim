@@ -1393,6 +1393,11 @@ pub struct EngineConfig {
     /// does. Off (default), it takes its KV only once fewer than `max_num_seqs` are running.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub decode_queue_holds_kv: bool,
+    /// vLLM only: each pass also reports the prompt tokens of each request in it and the KV loads
+    /// from the host tier that requests wait for ([`crate::engine::FpmDetail`]). It changes no
+    /// scheduling.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub pass_request_detail: bool,
     /// Divisor applied to modeled prefill and decode latency.
     #[serde(default = "default_one")]
     pub speedup_ratio: f64,
@@ -1530,6 +1535,8 @@ struct EngineConfigWire {
     long_prefill_token_threshold_adaptive: bool,
     #[serde(default)]
     decode_queue_holds_kv: bool,
+    #[serde(default)]
+    pass_request_detail: bool,
     #[serde(default = "default_one")]
     speedup_ratio: f64,
     #[serde(default = "default_one")]
@@ -1627,6 +1634,7 @@ impl<'de> Deserialize<'de> for EngineConfig {
             long_prefill_token_threshold: wire.long_prefill_token_threshold,
             long_prefill_token_threshold_adaptive: wire.long_prefill_token_threshold_adaptive,
             decode_queue_holds_kv: wire.decode_queue_holds_kv,
+            pass_request_detail: wire.pass_request_detail,
             speedup_ratio: wire.speedup_ratio,
             decode_speedup_ratio: wire.decode_speedup_ratio,
             wait_power_w: wire.wait_power_w,
@@ -1683,6 +1691,7 @@ impl Default for EngineConfig {
             long_prefill_token_threshold: 0,
             long_prefill_token_threshold_adaptive: false,
             decode_queue_holds_kv: false,
+            pass_request_detail: false,
             speedup_ratio: 1.0,
             decode_speedup_ratio: 1.0,
             wait_power_w: None,
@@ -2083,6 +2092,10 @@ impl EngineConfig {
             !self.decode_queue_holds_kv
                 || (self.backend == Backend::Vllm && self.worker_type == WorkerType::Decode),
             "decode_queue_holds_kv is supported only for backend=vllm decode workers"
+        );
+        ensure!(
+            self.backend == Backend::Vllm || !self.pass_request_detail,
+            "pass_request_detail is supported only for backend=vllm"
         );
         ensure!(
             self.backend == Backend::Sglang || self.prefill_decode_interval == 0,
