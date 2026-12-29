@@ -2362,6 +2362,18 @@ where
                 .as_ref()
                 .and_then(EncoderPool::next_deadline_ms),
         );
+        // A placement policy's own deadline (a dispatch gate's hold, a client retry).
+        let next_internal_deadline_ms = choose_next_timestamp(
+            next_internal_deadline_ms,
+            choose_next_timestamp(
+                self.prefill_placement
+                    .next_wakeup_ms()
+                    .filter(|&wakeup_ms| wakeup_ms > self.now_ms),
+                self.decode_placement
+                    .next_wakeup_ms()
+                    .filter(|&wakeup_ms| wakeup_ms > self.now_ms),
+            ),
+        );
         (
             choose_next_timestamp(
                 choose_next_timestamp(next_arrival_ms, next_event_ms),

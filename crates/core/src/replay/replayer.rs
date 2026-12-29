@@ -162,6 +162,10 @@ where
         self.0.advance_clock(now_ms).map_err(placement_boundary)
     }
 
+    fn next_wakeup_ms(&self) -> Option<f64> {
+        self.0.next_wakeup_ms()
+    }
+
     fn request_terminal(
         &mut self,
         request_id: Uuid,

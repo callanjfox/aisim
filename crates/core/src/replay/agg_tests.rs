@@ -1018,3 +1018,133 @@ fn native_replay_retracts_readmits_and_finishes_deterministically() {
         assert_eq!(run(), run());
     }
 }
+
+/// Holds every request until `release_ms`, then releases it to rank 0 (a dispatch gate's hold).
+struct HoldUntil {
+    release_ms: f64,
+    held: Vec<Uuid>,
+    clock_calls: Arc<Mutex<Vec<f64>>>,
+    terminal: Arc<Mutex<Vec<Uuid>>>,
+}
+
+impl PlacementPolicy<ReplayRequestPayload> for HoldUntil {
+    type Metadata = NoReplayMetadata;
+    type Observation = ();
+
+    fn place(
+        &mut self,
+        request: &ReplayRequestPayload,
+        _metadata: Self::Metadata,
+        _session_id: Option<String>,
+        _now_ms: f64,
+    ) -> anyhow::Result<crate::replay::PlacementEffects> {
+        self.held.push(
+            crate::replay::core::RequestIdentity::request_id(request)
+                .expect("test requests carry ids"),
+        );
+        Ok(crate::replay::PlacementEffects {
+            decision: PlacementDecision::Queued,
+            released: Vec::new(),
+        })
+    }
+
+    fn next_wakeup_ms(&self) -> Option<f64> {
+        (!self.held.is_empty()).then_some(self.release_ms)
+    }
+
+    fn advance_clock(&mut self, now_ms: f64) -> anyhow::Result<Vec<Placement>> {
+        self.clock_calls.lock().unwrap().push(now_ms);
+        if now_ms < self.release_ms {
+            return Ok(Vec::new());
+        }
+        Ok(self
+            .held
+            .drain(..)
+            .map(|request_id| Placement {
+                request_id,
+                scheduler_id: 0,
+                reported_overlap_tokens: 0,
+                cache_sample: None,
+                kv_hints: None,
+                placement_replica_id: None,
+            })
+            .collect())
+    }
+
+    fn observe(&mut self, _: (), _: f64) -> anyhow::Result<Vec<Placement>> {
+        Ok(Vec::new())
+    }
+
+    fn cancel_pending(&mut self, request_id: Uuid) -> bool {
+        let before = self.held.len();
+        self.held.retain(|held| *held != request_id);
+        self.held.len() != before
+    }
+
+    fn request_terminal(&mut self, request_id: Uuid, _: f64) -> anyhow::Result<Vec<Placement>> {
+        self.terminal.lock().unwrap().push(request_id);
+        Ok(Vec::new())
+    }
+
+    fn prefill_completed(&mut self, _: Uuid, _: f64) -> anyhow::Result<Vec<Placement>> {
+        Ok(Vec::new())
+    }
+
+    fn pending_count(&self) -> usize {
+        self.held.len()
+    }
+
+    fn worker_ready(&mut self, _: WorkerTopology, _: f64) -> anyhow::Result<Vec<Placement>> {
+        Ok(Vec::new())
+    }
+
+    fn worker_draining(&mut self, _: WorkerTopology, _: f64) -> anyhow::Result<Vec<Placement>> {
+        Ok(Vec::new())
+    }
+
+    fn worker_removed(&mut self, _: WorkerTopology, _: f64) -> anyhow::Result<Vec<Placement>> {
+        Ok(Vec::new())
+    }
+
+    fn topology_settled(&mut self, _: f64) -> anyhow::Result<Vec<Placement>> {
+        Ok(Vec::new())
+    }
+}
+
+#[test]
+fn a_held_request_is_released_at_the_policy_wakeup_in_an_idle_cluster() {
+    // The only request arrives at 0 and is held until 500 ms. Nothing else happens in the
+    // cluster, so only the policy's wake-up brings the replay to 500 ms.
+    let clock_calls = Arc::new(Mutex::new(Vec::new()));
+    let terminal = Arc::new(Mutex::new(Vec::new()));
+    let role_factory = ReplayEngineFactory::new()
+        .role_factory(
+            &ReplayEngineConfig::default(),
+            WorkerStage::Aggregated,
+            false,
+        )
+        .unwrap();
+    let (calls, ends) = (clock_calls.clone(), terminal.clone());
+    let runtime = AggRuntimeImpl::<HoldUntil, NoEngineEvents, NoReplayMetadata>::new_composed(
+        role_factory,
+        AdmissionQueue::new_requests(VecDeque::from([request(1, 0.0)]), ReplayMode::Trace),
+        1,
+        None,
+        move |_, _| {
+            Ok(HoldUntil {
+                release_ms: 500.0,
+                held: Vec::new(),
+                clock_calls: calls.clone(),
+                terminal: ends.clone(),
+            })
+        },
+    )
+    .unwrap();
+    runtime.run().unwrap();
+    assert!(
+        clock_calls.lock().unwrap().contains(&500.0),
+        "the replay never visited the wake-up: {:?}",
+        clock_calls.lock().unwrap()
+    );
+    assert_eq!(*terminal.lock().unwrap(), [Uuid::from_u128(1)]);
+}

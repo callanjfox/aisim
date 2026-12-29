@@ -418,6 +418,7 @@ where
     }
 
     /// Admit one external request into the collector, optional router, and worker pool.
+    /// Admit one external request into the collector, optional router, and worker pool.
     fn assign_request(
         &mut self,
         mut request: ReplayRequestPayload,
@@ -577,12 +578,18 @@ where
         };
         let next_internal_deadline_ms = choose_next_timestamp(
             choose_next_timestamp(
-                self.engine.next_internal_deadline_ms(),
-                self.engine.next_emission_ms(),
+                choose_next_timestamp(
+                    self.engine.next_internal_deadline_ms(),
+                    self.engine.next_emission_ms(),
+                ),
+                self.encoder
+                    .as_ref()
+                    .and_then(EncoderPool::next_deadline_ms),
             ),
-            self.encoder
-                .as_ref()
-                .and_then(EncoderPool::next_deadline_ms),
+            // A placement policy's own deadline (a dispatch gate's hold, a client retry).
+            self.placement
+                .next_wakeup_ms()
+                .filter(|&wakeup_ms| wakeup_ms > self.now_ms),
         );
         (
             choose_next_timestamp(
@@ -1376,6 +1383,9 @@ where
         Ok(())
     }
 
+    /// The client cancellation boundary is separate from a committed engine
+    /// batch's completion. Native cancellation suppresses future delivery but
+    /// does not rewind the already executed batch or claim server quiescence.
     /// The client cancellation boundary is separate from a committed engine
     /// batch's completion. Native cancellation suppresses future delivery but
     /// does not rewind the already executed batch or claim server quiescence.
