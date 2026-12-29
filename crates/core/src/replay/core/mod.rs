@@ -308,6 +308,12 @@ pub trait PlacementPolicy<Request> {
         _now_ms: f64,
     ) {
     }
+    /// Requests whose client gave up after repeated refusals
+    /// (the policy drops them from its retry queue), oldest first. The runtime ends each as
+    /// `Rejected`. Default: none.
+    fn take_abandoned(&mut self) -> Vec<Uuid> {
+        Vec::new()
+    }
     fn cancel_pending(&mut self, request_id: Uuid) -> bool;
     /// Discard all request state, including tentative placement state when
     /// cancellation precedes engine dispatch.

@@ -3272,6 +3272,7 @@ where
             changed |= self.finish_agentic_preparation()?;
             changed |= self.admission.advance_agentic_profile(self.now_ms)?;
             changed |= self.cancel_expired_agentic_profile()?;
+            changed |= self.abandon_given_up()?;
             changed |= self.admission.flush_agentic_runtime_feedback(self.now_ms)?;
             if self.admission.agentic_profile_client_complete(self.now_ms) {
                 return Ok(());
@@ -3540,6 +3541,33 @@ where
             self.profile_observers_started = true;
         }
         Ok(())
+    }
+
+    /// End the requests the prefill placement's client gave up on
+    /// (refused too often) as `Rejected`, through the same cancellation as a profile cancel, so
+    /// their routes are released and their dependents proceed.
+    fn abandon_given_up(&mut self) -> Result<bool> {
+        let abandoned = self.prefill_placement.take_abandoned();
+        if abandoned.is_empty() {
+            return Ok(false);
+        }
+        for uuid in abandoned {
+            if self.state(uuid).is_err() {
+                continue;
+            }
+            let handoff_id = self.state(uuid)?.handoff_id;
+            self.state_mut(uuid)?
+                .set_terminal_status(ReplayTerminalStatus::Rejected);
+            self.flow.apply_handoff_fact(
+                uuid,
+                HandoffFact::Canceled { handoff_id },
+                self.now_ms,
+                &mut self.collector,
+            )?;
+            self.notify_causal_terminal(uuid)?;
+        }
+        self.drive_pending_actions()?;
+        Ok(true)
     }
 
     fn cancel_expired_agentic_profile(&mut self) -> Result<bool> {

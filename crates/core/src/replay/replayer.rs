@@ -142,6 +142,10 @@ where
             .observe_scheduler_load(scheduler_id, tokens, requests, now_ms);
     }
 
+    fn take_abandoned(&mut self) -> Vec<Uuid> {
+        self.0.take_abandoned()
+    }
+
     fn wants_engine_gauges(&self) -> bool {
         self.0.wants_engine_gauges()
     }

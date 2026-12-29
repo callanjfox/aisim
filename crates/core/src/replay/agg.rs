@@ -1257,6 +1257,7 @@ where
             changed |= self.finish_agentic_preparation()?;
             changed |= self.admission.advance_agentic_profile(self.now_ms)?;
             changed |= self.cancel_expired_agentic_profile()?;
+            changed |= self.abandon_given_up()?;
             changed |= self.admission.flush_agentic_runtime_feedback(self.now_ms)?;
             if self.admission.agentic_profile_client_complete(self.now_ms) {
                 return Ok(());
@@ -1414,9 +1415,33 @@ where
         Ok(())
     }
 
-    /// The client cancellation boundary is separate from a committed engine
-    /// batch's completion. Native cancellation suppresses future delivery but
-    /// does not rewind the already executed batch or claim server quiescence.
+    /// End the requests the placement's client gave up on (refused too often, never dispatched) as
+    /// `Rejected`, as a profile cancel ends a queued request.
+    fn abandon_given_up(&mut self) -> anyhow::Result<bool> {
+        let abandoned = self.placement.take_abandoned();
+        if abandoned.is_empty() {
+            return Ok(false);
+        }
+        for uuid in abandoned {
+            if !self.requests.contains_key(&uuid) {
+                continue;
+            }
+            self.collector
+                .on_terminal(uuid, self.now_ms, ReplayTerminalStatus::Rejected);
+            self.admission.defer_causal_terminal(
+                uuid,
+                self.now_ms,
+                ReplayTerminalStatus::Rejected,
+            )?;
+            self.admission.defer_quiescent(uuid, self.now_ms)?;
+            self.requests.remove(&uuid);
+            self.progress.inc_completed();
+            let placements = self.placement.request_terminal(uuid, self.now_ms)?;
+            self.dispatch_placements(placements)?;
+        }
+        Ok(true)
+    }
+
     /// The client cancellation boundary is separate from a committed engine
     /// batch's completion. Native cancellation suppresses future delivery but
     /// does not rewind the already executed batch or claim server quiescence.
