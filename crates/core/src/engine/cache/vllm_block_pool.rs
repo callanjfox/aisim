@@ -83,6 +83,11 @@ pub(crate) enum SourceReleaseOrder {
     /// Like vLLM's SimpleCPU connector, which frees copied blocks in block
     /// order (`_process_store_completion`).
     HeadFirst,
+    /// Like vLLM's Mooncake Store connector: a finished request keeps every block it
+    /// references, reused prefix included, until its last store ends (`request_finished`
+    /// delays the free), then frees them together, tail first. Released store by store, a
+    /// chain's head would become evictable before its tail.
+    WholeRequest,
 }
 
 #[derive(Debug)]
@@ -124,6 +129,9 @@ struct CopySourceReuse {
 /// their per-copy representation remains exactly [`CopyState`].
 #[derive(Default)]
 struct SourceReuseTracker {
+    /// [`SourceReleaseOrder::WholeRequest`]: the blocks of finished requests, in release order,
+    /// each with one block a pending store still reads.
+    waiting_requests: Vec<(BlockCopyId, Vec<BlockCopyId>)>,
     by_copy: FxHashMap<BlockCopyId, CopySourceReuse>,
     pending: FxHashSet<SourceReuseDependency>,
     /// Holding pools only: each pending transfer's source copies, in request
@@ -1246,7 +1254,48 @@ impl VllmBlockPool {
         if let Some(sources) = tracker.held.remove(&dependency) {
             self.release_held_sources(sources, retain_source_read.then_some(dependency));
         }
+        self.release_waiting_requests();
         true
+    }
+
+    /// Release the blocks one request references, given in release order. Under
+    /// [`SourceReleaseOrder::WholeRequest`] they stay referenced while a pending store reads
+    /// any of them.
+    pub(crate) fn release_request(&mut self, copies: Vec<BlockCopyId>) {
+        if self.source_release == SourceReleaseOrder::WholeRequest
+            && let Some(&held) = copies.iter().find(|id| self.holds_source(**id))
+        {
+            self.source_reuse
+                .as_deref_mut()
+                .expect("a held source has its source-reuse sidecar")
+                .waiting_requests
+                .push((held, copies));
+            return;
+        }
+        for id in copies {
+            self.release(id);
+        }
+    }
+
+    /// Release, oldest first, the waiting requests no pending store reads any more.
+    fn release_waiting_requests(&mut self) {
+        let Some(tracker) = self.source_reuse.as_deref_mut() else {
+            return;
+        };
+        if tracker.waiting_requests.is_empty() {
+            return;
+        }
+        for (held, copies) in std::mem::take(&mut tracker.waiting_requests) {
+            if self.holds_source(held) {
+                self.source_reuse
+                    .as_deref_mut()
+                    .expect("a held source has its source-reuse sidecar")
+                    .waiting_requests
+                    .push((held, copies));
+            } else {
+                self.release_request(copies);
+            }
+        }
     }
 
     /// Return a satisfied transfer's held capacity in its release order.
@@ -1257,7 +1306,7 @@ impl VllmBlockPool {
     ) {
         // A backdated restore may need the completed read of its destination.
         // The pool carries its ID; the connector owns the completion clock.
-        if self.source_release == SourceReleaseOrder::TailFirst {
+        if self.source_release != SourceReleaseOrder::HeadFirst {
             sources.reverse();
         }
         for id in sources {
@@ -2807,6 +2856,37 @@ mod tests {
             assert!(pool.satisfy_source_reuse_dependency(dependency, false));
             pool.release(owned);
             pool.assert_lru_consistent();
+            assert_eq!(reserve(&mut pool, &[], 4).removed, removed, "{order:?}");
+        }
+    }
+
+    /// A prompt stored chunk by chunk, whose first store ends first, is still evicted from its
+    /// tail. Store by store, its head went first, and the router's index lost the chain below it.
+    #[test]
+    fn a_whole_request_release_keeps_a_chain_evictable_from_its_tail() {
+        for (order, removed) in [
+            (SourceReleaseOrder::TailFirst, [6, 7, 9, 8]),
+            (SourceReleaseOrder::WholeRequest, [9, 8, 7, 6]),
+        ] {
+            let mut pool = VllmBlockPool::new(4);
+            pool.hold_pending_sources(order);
+            // 6 is a prefix the request reused; 7 and 8..=9 are stored by two passes.
+            let chain = [6, 7, 8, 9].map(|hash| cache_copy(&mut pool, hash));
+            let [first, second] = [41, 42].map(SourceReuseDependency::from_adapter_id);
+            pool.attach_source_reuse_dependency(&chain[1..2], first);
+            pool.attach_source_reuse_dependency(&chain[2..], second);
+            pool.release_request(chain.into_iter().rev().collect());
+            assert!(pool.satisfy_source_reuse_dependency(first, false));
+            if order == SourceReleaseOrder::WholeRequest {
+                assert_eq!((pool.num_active(), pool.num_inactive()), (4, 0));
+                assert!(
+                    pool.reserve(&[], 1).is_none(),
+                    "the request's blocks are not free"
+                );
+            }
+            assert!(pool.satisfy_source_reuse_dependency(second, false));
+            pool.assert_lru_consistent();
+            assert_eq!((pool.num_active(), pool.num_inactive()), (0, 4));
             assert_eq!(reserve(&mut pool, &[], 4).removed, removed, "{order:?}");
         }
     }

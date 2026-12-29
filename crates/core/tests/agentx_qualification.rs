@@ -453,8 +453,10 @@ fn agentx_g2_warmup_retains_host_state_without_measuring_preparation(
         .filter_map(|row| row.quiescent_at_ms)
         .max_by(f64::total_cmp)
         .unwrap();
+    // With a shared pool the primer keeps all of G1 until its D2H ends, so the
+    // other warmup requests run after it and leave none outstanding.
     assert!(
-        origin > settled,
+        origin > settled || (shared && origin == settled),
         "the barrier must wait for the outstanding D2H: {phases:?}"
     );
     assert_eq!(warm.request_counts.completed_requests, 3);

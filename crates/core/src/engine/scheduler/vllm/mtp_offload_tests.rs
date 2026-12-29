@@ -278,16 +278,16 @@ fn a_preempted_request_waits_for_the_block_a_shared_store_holds() {
         .with_bandwidths(0.001, 1.0)
         .cluster_shared("tp1");
     let mut args = args(2, 16, false, false);
-    (args.worker_type, args.num_gpu_blocks) = (WorkerType::Decode, 2);
+    (args.worker_type, args.num_gpu_blocks) = (WorkerType::Decode, 3);
     (args.enable_prefix_caching, args.native_host_offload) = (true, Some(host));
     let mut core = VllmCore::new_with_worker_rank(args, 0, 0, 0, false, Some(&binding)).unwrap();
     let mut collector = crate::engine::trace::TraceCollector::default();
 
-    // The first request leaves; the pool holds its prompt block while it copies it.
+    // The first request leaves; it keeps both its blocks while the pool copies the prompt's.
     submit(&mut core, 1, 4, 1);
     let seed = core.execute_pass(&mut collector, 0.0);
     core.complete_engine_boundary(seed.end_ms);
-    assert_eq!(core.kv_manager.num_active_blocks(), 1);
+    assert_eq!(core.kv_manager.num_active_blocks(), 2);
 
     // The second request fills the other block, and its next tokens need one more.
     let uuid = submit(&mut core, 2, 3, 3);

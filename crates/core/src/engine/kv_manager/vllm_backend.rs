@@ -2204,16 +2204,14 @@ impl VllmKvManager {
             manager.release(&mut self.pool, state);
         }
         lease.pending_capacity_writes = None;
-        for copy in lease.opaque_copies.drain(..).rev() {
-            self.pool.release(copy);
-        }
+        let mut copies = Vec::with_capacity(lease.opaque_copies.len() + lease.entries.len());
+        copies.extend(lease.opaque_copies.drain(..).rev());
         for entry in lease.entries.iter_mut().rev() {
-            if let Some(copy) = entry.copy.take() {
-                self.pool.release(copy);
-            }
+            copies.extend(entry.copy.take());
             entry.pending_cache = false;
             entry.capacity_write_pending = false;
         }
+        self.pool.release_request(copies);
     }
 
     fn pending_capacity_write_dependencies(

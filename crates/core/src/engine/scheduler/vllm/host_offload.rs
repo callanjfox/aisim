@@ -620,13 +620,15 @@ impl VllmHostOffloadAdapter {
 
     /// Whether a store keeps a reference on the G1 blocks it copies until the
     /// copy completes, and the order it frees them in: the connector's rule,
-    /// or tail first for a cluster-shared pool, like Mooncake Store and
-    /// LMCache MP, and for a hybrid G2, whose state allocations are not fenced
+    /// or whole requests for a cluster-shared pool, like Mooncake Store, or
+    /// tail first for a hybrid G2, whose state allocations are not fenced
     /// behind a pending copy.
     pub(super) fn store_source_hold(&self) -> Option<SourceReleaseOrder> {
-        self.rules
-            .holds_store_sources
-            .or((self.shared || self.hybrid.is_some()).then_some(SourceReleaseOrder::TailFirst))
+        self.rules.holds_store_sources.or(if self.hybrid.is_some() {
+            Some(SourceReleaseOrder::TailFirst)
+        } else {
+            self.shared.then_some(SourceReleaseOrder::WholeRequest)
+        })
     }
 
     /// Whether a waiting request that holds G1 for a load is admitted before
