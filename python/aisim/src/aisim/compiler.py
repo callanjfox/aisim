@@ -1012,6 +1012,11 @@ def _worker_engine_args(
         payload["wait_power_w"] = worker.wait_power_w
     if backend == "sglang" and role == "decode" and cache.decode_radix_cache:
         payload["sglang"] = {"disaggregation_decode_enable_radix_cache": True}
+    # Only when set, so a run without them compiles to the same engine arguments.
+    if worker.scheduler.long_prefill_token_threshold:
+        payload["long_prefill_token_threshold"] = worker.scheduler.long_prefill_token_threshold
+    if worker.scheduler.long_prefill_token_threshold_adaptive:
+        payload["long_prefill_token_threshold_adaptive"] = True
     if worker.scheduler.async_scheduling is not None:
         payload["async_scheduling"] = worker.scheduler.async_scheduling
     if worker.scheduler.launch is not None:

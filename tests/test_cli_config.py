@@ -501,6 +501,31 @@ def test_prediction_scheduler_defaults_are_role_aware() -> None:
     assert hosted.prefill is not None and hosted.prefill.host_loop is True
 
 
+def test_prediction_long_prefill_threshold_defaults_off_and_validates() -> None:
+    engine = _engine()
+    config = CorePredictionConfig.model_validate({"engine": engine})
+    assert config.engine.workers.aggregated is not None
+    assert config.engine.workers.aggregated.scheduler.long_prefill_token_threshold == 0
+    assert config.engine.workers.aggregated.scheduler.long_prefill_token_threshold_adaptive is False
+
+    engine["workers"]["aggregated"] = {"scheduler": {"long_prefill_token_threshold_adaptive": True}}
+    with pytest.raises(ValidationError, match="requires a nonzero long_prefill_token_threshold"):
+        CorePredictionConfig.model_validate({"engine": engine})
+
+    engine["workers"]["aggregated"] = {
+        "scheduler": {"long_prefill_token_threshold": 2048, "long_prefill_token_threshold_adaptive": True}
+    }
+    config = CorePredictionConfig.model_validate({"engine": engine})
+    assert config.engine.workers.aggregated is not None
+    assert config.engine.workers.aggregated.scheduler.long_prefill_token_threshold_adaptive is True
+
+    engine = _engine()
+    engine["backend"] = "sglang"
+    engine["workers"]["aggregated"] = {"scheduler": {"long_prefill_token_threshold": 2048}}
+    with pytest.raises(ValidationError, match="long_prefill_token_threshold is supported only for backend=vllm"):
+        CorePredictionConfig.model_validate({"engine": engine})
+
+
 def test_prediction_rejects_nonpositive_prefill_schedule_interval() -> None:
     engine = _engine()
     engine["workers"]["aggregated"] = {"scheduler": {"prefill_schedule_interval": 0}}

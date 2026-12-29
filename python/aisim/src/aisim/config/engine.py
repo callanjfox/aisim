@@ -163,6 +163,21 @@ class SchedulerPredictionConfig(StrictModel):
     prefill_schedule_interval: PositiveInt = Field(
         default=1, description="vLLM only: admit prefill once every N attention-DP group passes."
     )
+    long_prefill_token_threshold: NonNegativeInt = Field(
+        default=0,
+        description=(
+            "vLLM only: vLLM's --long-prefill-token-threshold. With chunked prefill, a request gets at most this many "
+            "new tokens per pass while more than one request is running or waiting; the rest of the budget goes to "
+            "later requests. Zero (vLLM's default) is off."
+        ),
+    )
+    long_prefill_token_threshold_adaptive: StrictBool = Field(
+        default=False,
+        description=(
+            "vLLM only: vLLM's --long-prefill-token-threshold-adaptive. Floors the cap at max_batched_tokens divided "
+            "by the running plus waiting requests. Requires a nonzero long_prefill_token_threshold."
+        ),
+    )
     prefill_decode_interval: NonNegativeInt = Field(
         default=0,
         description=(
@@ -1891,6 +1906,8 @@ def _validate_prediction_scheduler_backend(engine: EnginePredictionConfig) -> No
             continue
         for field, backend, default in (
             ("prefill_schedule_interval", "vllm", 1),
+            ("long_prefill_token_threshold", "vllm", 0),
+            ("long_prefill_token_threshold_adaptive", "vllm", False),
             ("prefill_decode_interval", "sglang", 0),
             ("scheduler_select_time_ms", "sglang", 0.0),
             ("async_scheduling", "vllm", None),
@@ -1899,6 +1916,11 @@ def _validate_prediction_scheduler_backend(engine: EnginePredictionConfig) -> No
         ):
             if engine.backend != backend and getattr(worker.scheduler, field) != default:
                 raise ValueError(f"workers.{role}.scheduler.{field} is supported only for backend={backend}")
+        if worker.scheduler.long_prefill_token_threshold_adaptive and not worker.scheduler.long_prefill_token_threshold:
+            raise ValueError(
+                f"workers.{role}.scheduler.long_prefill_token_threshold_adaptive requires a nonzero "
+                "long_prefill_token_threshold"
+            )
         if (
             worker.scheduler.scheduler_select_time_ms
             and isinstance(worker, HostWorkerPredictionConfig)

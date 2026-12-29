@@ -223,6 +223,13 @@ pub(crate) struct MockEngineArgs {
     pub enable_prefix_caching: bool,
     #[builder(default = "true")]
     pub enable_chunked_prefill: bool,
+    /// vLLM `--long-prefill-token-threshold`; see
+    /// `EngineConfig::long_prefill_token_threshold`. 0 is off.
+    #[builder(default = "0")]
+    pub long_prefill_token_threshold: usize,
+    /// vLLM `--long-prefill-token-threshold-adaptive`.
+    #[builder(default = "false")]
+    pub long_prefill_token_threshold_adaptive: bool,
     #[builder(default = "1.0")]
     pub speedup_ratio: f64,
     #[builder(default = "1.0")]

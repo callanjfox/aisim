@@ -14,6 +14,9 @@
 // MTP/G2 semantics additionally adapted from vLLM v0.32.0, commit
 // 5df63a7203cdb9328d824a27b682e77c7b9928be, vllm/v1/core/sched/scheduler.py
 // and vllm/v1/core/kv_cache_manager.py; see THIRD_PARTY_NOTICES.md.
+// The long prefill token threshold adapts vLLM v0.34.0, commit
+// 62d4bc3c7e33b1b6c906e233e6af2d3506c482ca, vllm/v1/core/sched/scheduler.py;
+// see THIRD_PARTY_NOTICES.md.
 
 use std::collections::VecDeque;
 use std::time::Duration;
@@ -732,6 +735,9 @@ pub(crate) struct VllmCore {
     wave_step: u64,
     attention_dp_size: u32,
     prefill_capacity_bound: bool,
+    /// This pass's `long_prefill_token_threshold` cap on one request's new
+    /// tokens; 0 when off (see `long_prefill_cap`).
+    pass_long_prefill_cap: usize,
     passes_executed: u64,
     belady_oracle: Option<BeladyOracle>,
     /// With async scheduling, the boundary that completed the latest pass
@@ -1217,6 +1223,7 @@ impl VllmCore {
             wave_step: 0,
             attention_dp_size: 1,
             prefill_capacity_bound: false,
+            pass_long_prefill_cap: 0,
             passes_executed: 0,
             last_pass_end_ms: None,
             pass_ran_work: false,
@@ -3076,6 +3083,7 @@ impl VllmCore {
         let poll_index = self.passes_executed;
         self.release_due_activations(poll_index, now_ms);
         let mut token_budget = self.args.max_num_batched_tokens.unwrap_or(usize::MAX);
+        self.pass_long_prefill_cap = self.long_prefill_cap(previous_in_flight);
         let cadence_step = self.wave_step.is_multiple_of(
             u64::try_from(self.args.prefill_schedule_interval)
                 .expect("prefill schedule interval fits in u64"),
@@ -4271,8 +4279,73 @@ impl VllmCore {
                 known,
                 desired,
                 junction,
-                self.args.max_num_batched_tokens.unwrap_or(usize::MAX),
+                self.align_max_tokens(),
             )
+    }
+
+    /// The largest chunk vLLM's state-cache alignment assumes a prefill can
+    /// take: `max_num_scheduled_tokens`, or the configured
+    /// `long_prefill_token_threshold` when lower (vLLM 0.34
+    /// `_mamba_block_aligned_split`).
+    fn align_max_tokens(&self) -> usize {
+        let max = self.args.max_num_batched_tokens.unwrap_or(usize::MAX);
+        match self.args.long_prefill_token_threshold {
+            0 => max,
+            threshold => max.min(threshold),
+        }
+    }
+
+    /// vLLM 0.34 `Scheduler.schedule` (vllm/v1/core/sched/scheduler.py at
+    /// v0.34.0): the per-request new-token cap for this pass. Off (0) unless
+    /// chunked prefill is on, `long_prefill_token_threshold` is nonzero and
+    /// more than one request is running or waiting (`get_request_counts`):
+    /// with one request there is nobody to starve. With
+    /// `long_prefill_token_threshold_adaptive` the cap is floored at
+    /// `max_num_batched_tokens // (running + waiting)`.
+    ///
+    /// A request that reaches the queue after vLLM formed this pass (async
+    /// scheduling, `admissible_from_pass` or `launch`) is not yet in vLLM's
+    /// waiting queue and does not count, unless the engine is idle, where
+    /// the pass admits it.
+    fn long_prefill_cap(&self, previous_in_flight: bool) -> usize {
+        let threshold = self.args.long_prefill_token_threshold;
+        // `EngineConfig::validate` accepts a threshold only for backend=vllm.
+        if threshold == 0 || !self.args.enable_chunked_prefill {
+            return 0;
+        }
+        let adaptive = self.args.long_prefill_token_threshold_adaptive;
+        let idle = !previous_in_flight && self.state.running.is_empty();
+        let mut eligible = self.state.running.len();
+        for uuid in self
+            .state
+            .waiting_members
+            .iter()
+            .chain(self.state.connector_waiting_members.iter())
+        {
+            if !adaptive && eligible > 1 {
+                break;
+            }
+            let Some(request) = self.state.requests.get(uuid) else {
+                continue;
+            };
+            let queued_arrival = if self.args.launch.is_some() {
+                previous_in_flight && request.arrival_ms >= self.next_decision_ms
+            } else {
+                request.admissible_from_pass > self.passes_executed
+            };
+            if idle || !queued_arrival {
+                eligible += 1;
+            }
+        }
+        if eligible <= 1 {
+            return 0;
+        }
+        if adaptive {
+            let input_budget = self.args.max_num_batched_tokens.unwrap_or(usize::MAX);
+            threshold.max(input_budget / eligible)
+        } else {
+            threshold
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -4350,6 +4423,16 @@ impl VllmCore {
         {
             return Ok(ScheduleOutcome::Blocked);
         }
+        // vLLM 0.34 `Scheduler.schedule`: `if 0 < long_prefill_token_threshold
+        // < num_new_tokens: num_new_tokens = long_prefill_token_threshold`,
+        // then the budget. The rest of the budget stays with later requests.
+        let long_cap = self.pass_long_prefill_cap;
+        let chunk_budget = if long_cap > 0 && remaining_known_tokens > long_cap {
+            (*token_budget).min(long_cap)
+        } else {
+            *token_budget
+        };
+        let align_max_tokens = self.align_max_tokens();
 
         let mtp = if let Some(nextn) = self.native_mtp_depth {
             let pad_waiting = from_waiting
@@ -4362,7 +4445,7 @@ impl VllmCore {
                 request.pending_draft_count,
                 nextn,
                 !policy::generation_complete(&request.sequence, self.args.max_model_len),
-                *token_budget,
+                chunk_budget,
                 self.args.max_model_len,
                 pad_waiting,
             ) else {
@@ -4394,9 +4477,9 @@ impl VllmCore {
                         effective_computed_before,
                         prompt_len,
                         request.sequence.len(),
-                        remaining_known_tokens.min(*token_budget),
+                        remaining_known_tokens.min(chunk_budget),
                         request.sequence.lease.grouped_junction(),
-                        self.args.max_num_batched_tokens.unwrap_or(usize::MAX),
+                        align_max_tokens,
                     ),
                     None,
                 ),
@@ -4404,7 +4487,7 @@ impl VllmCore {
                     effective_computed_before,
                     prompt_len,
                     request.sequence.len(),
-                    remaining_known_tokens.min(*token_budget),
+                    remaining_known_tokens.min(chunk_budget),
                     junction,
                 ),
             },

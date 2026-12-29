@@ -1069,6 +1069,10 @@ fn is_default_shared_host_offload_bandwidth(value: &f64) -> bool {
     *value == DEFAULT_SHARED_HOST_OFFLOAD_BANDWIDTH_GBPS
 }
 
+fn is_zero_usize(value: &usize) -> bool {
+    *value == 0
+}
+
 fn is_zero(value: &f64) -> bool {
     *value == 0.0
 }
@@ -1373,6 +1377,17 @@ pub struct EngineConfig {
     /// Whether a prompt may be split across scheduler passes.
     #[serde(default = "default_true")]
     pub enable_chunked_prefill: bool,
+    /// vLLM `--long-prefill-token-threshold` (vLLM 0.34
+    /// `SchedulerConfig.long_prefill_token_threshold`): with chunked prefill,
+    /// a request gets at most this many new tokens per pass while more than
+    /// one request is running or waiting. 0 (default) is off.
+    #[serde(default, skip_serializing_if = "is_zero_usize")]
+    pub long_prefill_token_threshold: usize,
+    /// vLLM `--long-prefill-token-threshold-adaptive`: the cap is floored at
+    /// `max_num_batched_tokens` divided by the running plus waiting requests.
+    /// Only with a nonzero threshold.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub long_prefill_token_threshold_adaptive: bool,
     /// Divisor applied to modeled prefill and decode latency.
     #[serde(default = "default_one")]
     pub speedup_ratio: f64,
@@ -1504,6 +1519,10 @@ struct EngineConfigWire {
     enable_prefix_caching: bool,
     #[serde(default = "default_true")]
     enable_chunked_prefill: bool,
+    #[serde(default)]
+    long_prefill_token_threshold: usize,
+    #[serde(default)]
+    long_prefill_token_threshold_adaptive: bool,
     #[serde(default = "default_one")]
     speedup_ratio: f64,
     #[serde(default = "default_one")]
@@ -1598,6 +1617,8 @@ impl<'de> Deserialize<'de> for EngineConfig {
             launch: wire.launch,
             enable_prefix_caching: wire.enable_prefix_caching,
             enable_chunked_prefill: wire.enable_chunked_prefill,
+            long_prefill_token_threshold: wire.long_prefill_token_threshold,
+            long_prefill_token_threshold_adaptive: wire.long_prefill_token_threshold_adaptive,
             speedup_ratio: wire.speedup_ratio,
             decode_speedup_ratio: wire.decode_speedup_ratio,
             wait_power_w: wire.wait_power_w,
@@ -1651,6 +1672,8 @@ impl Default for EngineConfig {
             launch: None,
             enable_prefix_caching: true,
             enable_chunked_prefill: true,
+            long_prefill_token_threshold: 0,
+            long_prefill_token_threshold_adaptive: false,
             speedup_ratio: 1.0,
             decode_speedup_ratio: 1.0,
             wait_power_w: None,
@@ -2032,6 +2055,21 @@ impl EngineConfig {
             self.backend == Backend::Vllm || self.prefill_schedule_interval == 1,
             "prefill_schedule_interval is supported only for backend=vllm; use prefill_decode_interval for backend=sglang"
         );
+        ensure!(
+            self.backend == Backend::Vllm || self.long_prefill_token_threshold == 0,
+            "long_prefill_token_threshold is supported only for backend=vllm"
+        );
+        ensure!(
+            self.long_prefill_token_threshold > 0 || !self.long_prefill_token_threshold_adaptive,
+            "long_prefill_token_threshold_adaptive requires a nonzero long_prefill_token_threshold"
+        );
+        if let Some(max_model_len) = self.max_model_len {
+            ensure!(
+                self.long_prefill_token_threshold <= max_model_len,
+                "long_prefill_token_threshold ({}) cannot be greater than the max_model_len ({max_model_len})",
+                self.long_prefill_token_threshold
+            );
+        }
         ensure!(
             self.backend == Backend::Sglang || self.prefill_decode_interval == 0,
             "prefill_decode_interval is supported only for backend=sglang"
@@ -4293,6 +4331,60 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn long_prefill_threshold_defaults_off_and_validates() {
+        for backend in ["vllm", "sglang", "trtllm"] {
+            let mut config: EngineConfig =
+                serde_json::from_value(serde_json::json!({ "backend": backend })).unwrap();
+            assert_eq!(config.long_prefill_token_threshold, 0);
+            assert!(!config.long_prefill_token_threshold_adaptive);
+            // Off, the fields are not written: serialized configs keep their bytes.
+            let encoded = serde_json::to_value(&config).unwrap();
+            assert!(encoded.get("long_prefill_token_threshold").is_none());
+            assert!(
+                encoded
+                    .get("long_prefill_token_threshold_adaptive")
+                    .is_none()
+            );
+
+            config.long_prefill_token_threshold = 2048;
+            config.long_prefill_token_threshold_adaptive = true;
+            if backend == "vllm" {
+                config.validate().unwrap();
+                let decoded: EngineConfig =
+                    serde_json::from_str(&serde_json::to_string(&config).unwrap()).unwrap();
+                assert_eq!(decoded.long_prefill_token_threshold, 2048);
+                assert!(decoded.long_prefill_token_threshold_adaptive);
+            } else {
+                assert!(
+                    config.validate().unwrap_err().to_string().contains(
+                        "long_prefill_token_threshold is supported only for backend=vllm"
+                    )
+                );
+            }
+        }
+        let mut config: EngineConfig =
+            serde_json::from_value(serde_json::json!({ "backend": "vllm" })).unwrap();
+        config.long_prefill_token_threshold_adaptive = true;
+        assert!(
+            config
+                .validate()
+                .unwrap_err()
+                .to_string()
+                .contains("requires a nonzero long_prefill_token_threshold")
+        );
+        config.long_prefill_token_threshold_adaptive = false;
+        config.max_model_len = Some(1024);
+        config.long_prefill_token_threshold = 2048;
+        assert!(
+            config
+                .validate()
+                .unwrap_err()
+                .to_string()
+                .contains("cannot be greater than the max_model_len (1024)")
+        );
     }
 
     #[test]

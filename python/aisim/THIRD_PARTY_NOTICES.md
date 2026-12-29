@@ -2817,6 +2817,27 @@ These are modified Rust simulation adaptations; no upstream source file is
 vendored.
 
 
+## vLLM long prefill token threshold
+
+The per-pass long prefill cap in repository-root
+`crates/core/src/engine/scheduler/vllm/core.rs` (`long_prefill_cap`,
+`align_max_tokens` and the chunk budget in `schedule_request`), its
+configuration plumbing (`crates/core/src/engine/{config.rs,common/protocols.rs,scheduler/rank.rs}`,
+`python/aisim/src/aisim/config/engine.py`, `python/aisim/src/aisim/compiler.py`),
+and the tests in `crates/core/src/engine/scheduler/vllm/long_prefill_tests.rs`
+adapt `long_prefill_token_threshold` and `long_prefill_token_threshold_adaptive`
+of vLLM v0.34.0, commit `62d4bc3c7e33b1b6c906e233e6af2d3506c482ca`:
+
+- https://github.com/vllm-project/vllm/blob/62d4bc3c7e33b1b6c906e233e6af2d3506c482ca/vllm/v1/core/sched/scheduler.py
+- https://github.com/vllm-project/vllm/blob/62d4bc3c7e33b1b6c906e233e6af2d3506c482ca/vllm/config/scheduler.py
+
+Copyright contributors to the vLLM project. Licensed under Apache-2.0:
+https://github.com/vllm-project/vllm/blob/62d4bc3c7e33b1b6c906e233e6af2d3506c482ca/LICENSE
+
+These are modified Rust simulation adaptations; no upstream source file is
+vendored.
+
+
 ## SGLang extra-buffer hybrid prefix checkpoints
 
 Modified checkpoint ownership/tracking contracts in repository-root

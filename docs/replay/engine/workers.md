@@ -56,6 +56,8 @@ engine:
 | `workers.<role>.scheduler.max_batched_tokens` | `8192` | Prefill and aggregated: `{choices: [8192, 16384, 32768]}`; decode: fixed | Positive. Token budget for one scheduler pass: per attention-DP rank on vLLM, the worker's launch value on SGLang. See [SGLang note](#batch-limits). |
 | `workers.<role>.scheduler.max_sequences` | `256`; `1` for `prefill` | Prefill: `{choices: [1, 2, 4, 8, 16, 32, 64, 128, 256]}`; others: `{choices: [256, 512, 1024]}` | Positive. Maximum running requests on one attention-DP rank. |
 | `workers.<role>.scheduler.prefill_schedule_interval` | `1` | predict only | vLLM only. See [vLLM prefill schedule interval](#vllm-prefill-schedule-interval). |
+| `workers.<role>.scheduler.long_prefill_token_threshold` | `0` | predict only | vLLM only. See [vLLM long prefill threshold](#vllm-long-prefill-threshold). |
+| `workers.<role>.scheduler.long_prefill_token_threshold_adaptive` | `false` | predict only | vLLM only. See [vLLM long prefill threshold](#vllm-long-prefill-threshold). |
 | `workers.<role>.scheduler.prefill_decode_interval` | `0` | predict only | SGLang only. See [SGLang prefill/decode interval](#sglang-prefilldecode-interval). |
 | `workers.<role>.scheduler.scheduler_select_time_ms` | `0` | predict only | A positive cost requires the built-in engine, `backend: sglang`, `host_loop: false`, and no AFD on the worker. See [SGLang batch-selection cost](#sglang-batch-selection-cost). |
 | `workers.decode.scheduler.load_balance_method` | `round_robin` | predict only | SGLang PD decode only (`--load-balance-method`). `total_tokens` places a request on the attention-DP rank with the smallest scheduler token budget; `round_robin` takes ranks in turn. |
@@ -336,6 +338,35 @@ cache or run a new prefill. The simulator models allocation and restoration
 ordering, without a separate host-copy latency for these backups. On prefill
 workers, completed sources retain their request row and KV until transfer
 release, so waiting sources may be blocked even when no prefill is running.
+
+<a id="vllm-long-prefill-threshold"></a>
+
+### vLLM long prefill threshold
+
+`long_prefill_token_threshold: N` mirrors vLLM 0.34's
+`--long-prefill-token-threshold`. With chunked prefill, each pass gives a
+request at most `N` new tokens, then the pass's remaining token budget; the
+rest of the budget goes to the next running and waiting requests in order. The
+cap applies only while more than one request is running or waiting (a lone
+request takes the whole budget). `0` (vLLM's default) turns it off.
+`long_prefill_token_threshold_adaptive: true` floors the cap at
+`max_batched_tokens` divided by the running plus waiting requests. See vLLM
+v0.34.0 `Scheduler.schedule` ([`scheduler.py:770-785`](https://github.com/vllm-project/vllm/blob/62d4bc3c7e33b1b6c906e233e6af2d3506c482ca/vllm/v1/core/sched/scheduler.py#L770-L785),
+[`:860-861`](https://github.com/vllm-project/vllm/blob/62d4bc3c7e33b1b6c906e233e6af2d3506c482ca/vllm/v1/core/sched/scheduler.py#L860-L861),
+[`:1382-1383`](https://github.com/vllm-project/vllm/blob/62d4bc3c7e33b1b6c906e233e6af2d3506c482ca/vllm/v1/core/sched/scheduler.py#L1382-L1383)) and
+[`config/scheduler.py:90-102`](https://github.com/vllm-project/vllm/blob/62d4bc3c7e33b1b6c906e233e6af2d3506c482ca/vllm/config/scheduler.py#L90-L102).
+
+vLLM 0.34 has no `max_num_partial_prefills` or `max_long_partial_prefills`;
+those were V0 scheduler options and left with it. A request that reaches the
+engine after vLLM formed the pass (async scheduling) is not counted until the
+next pass.
+
+```yaml
+engine:
+  workers:
+    prefill:
+      scheduler: {max_batched_tokens: 8192, long_prefill_token_threshold: 4096}
+```
 
 <a id="vllm-prefill-schedule-interval"></a>
 

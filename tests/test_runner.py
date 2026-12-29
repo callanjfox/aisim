@@ -1647,6 +1647,7 @@ engine:
     "backend,field,value",
     [
         ("vllm", "prefill_schedule_interval", 4),
+        ("vllm", "long_prefill_token_threshold", 2048),
         ("sglang", "prefill_decode_interval", 20),
         ("vllm", "async_scheduling", False),
     ],
