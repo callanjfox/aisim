@@ -108,6 +108,8 @@ pub(crate) struct DisaggRequestState {
     decode_worker_idx: Option<usize>,
     pub(crate) prefill_routed: bool,
     pub(crate) prefill_started: bool,
+    /// The decode placement heard of the first decode token.
+    pub(crate) decode_first_token: bool,
     pub(crate) destination_routed: bool,
     pub(crate) pending_prefill_action: Option<IssuedHandoffAction>,
     pub(crate) pending_destination_action: Option<IssuedHandoffAction>,
@@ -164,6 +166,7 @@ impl DisaggRequestState {
             decode_worker_idx: None,
             prefill_routed: false,
             prefill_started: false,
+            decode_first_token: false,
             destination_routed: false,
             pending_prefill_action: None,
             pending_destination_action: None,

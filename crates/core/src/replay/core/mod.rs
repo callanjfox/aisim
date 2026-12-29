@@ -342,6 +342,13 @@ pub trait PlacementPolicy<Request> {
         Ok(Vec::new())
     }
     fn prefill_completed(&mut self, request_id: Uuid, now_ms: f64) -> Result<Vec<Placement>>;
+    /// P/D mode only, on the decode placement: the decode worker emitted the request's first
+    /// output token, at `now_ms`, the end of that pass. It fires at most once per request, after
+    /// `prefill_completed` and before `request_terminal`. A request that ends without a decode
+    /// token gets none. Default: ignored.
+    fn decode_first_token(&mut self, _request_id: Uuid, _now_ms: f64) -> Result<()> {
+        Ok(())
+    }
     fn pending_count(&self) -> usize;
     fn worker_ready(&mut self, worker: WorkerTopology, now_ms: f64) -> Result<Vec<Placement>>;
     fn worker_draining(&mut self, worker: WorkerTopology, now_ms: f64) -> Result<Vec<Placement>>;

@@ -29,6 +29,8 @@ struct PrefillCallback {
 }
 
 type CallbackLog = Rc<RefCell<Vec<PrefillCallback>>>;
+/// One `(stage, request, now_ms)` per `decode_first_token`.
+type TokenLog = Rc<RefCell<Vec<(WorkerStage, Uuid, f64)>>>;
 
 /// Delegates to round-robin placement and records the prefill callbacks. With
 /// `hold_first`, it queues the first request it places until another
@@ -37,6 +39,7 @@ struct RecordingPlacement<P> {
     stage: WorkerStage,
     inner: P,
     log: CallbackLog,
+    tokens: TokenLog,
     hold_first: bool,
     placed: usize,
     held: Option<Placement>,
@@ -126,6 +129,13 @@ where
         self.inner.prefill_completed(request_id, now_ms)
     }
 
+    fn decode_first_token(&mut self, request_id: Uuid, now_ms: f64) -> anyhow::Result<()> {
+        self.tokens
+            .borrow_mut()
+            .push((self.stage, request_id, now_ms));
+        self.inner.decode_first_token(request_id, now_ms)
+    }
+
     fn pending_count(&self) -> usize {
         self.inner.pending_count() + usize::from(self.held.is_some())
     }
@@ -161,6 +171,7 @@ where
 
 struct RecordingComposition {
     log: CallbackLog,
+    tokens: TokenLog,
     hold_first: bool,
 }
 
@@ -170,6 +181,7 @@ impl RecordingComposition {
             stage,
             inner,
             log: Rc::clone(&self.log),
+            tokens: Rc::clone(&self.tokens),
             // The decode pool never sees a prefill start that would release it.
             hold_first: self.hold_first && stage != WorkerStage::Decode,
             placed: 0,
@@ -292,12 +304,26 @@ fn request(
 }
 
 fn run(spec: ReplaySpec, hold_first: bool) -> (ReplayReport, Vec<PrefillCallback>) {
+    let (report, log, _) = run_with_tokens(spec, hold_first);
+    (report, log)
+}
+
+fn run_with_tokens(
+    spec: ReplaySpec,
+    hold_first: bool,
+) -> (
+    ReplayReport,
+    Vec<PrefillCallback>,
+    Vec<(WorkerStage, Uuid, f64)>,
+) {
     let log = CallbackLog::default();
+    let tokens = TokenLog::default();
     let report = Replayer::with_composition(
         spec,
         ReplayEngineFactory::new(),
         RecordingComposition {
             log: Rc::clone(&log),
+            tokens: Rc::clone(&tokens),
             hold_first,
         },
     )
@@ -310,7 +336,7 @@ fn run(spec: ReplaySpec, hold_first: bool) -> (ReplayReport, Vec<PrefillCallback
     .run()
     .unwrap();
     let log = log.take();
-    (report, log)
+    (report, log, tokens.take())
 }
 
 fn record<'a>(report: &'a ReplayReport, id: &str) -> &'a PerRequestRecord {
@@ -489,5 +515,37 @@ fn prefill_started_releases_a_request_held_for_another_prefill() {
             .map(|callback| callback.request_id)
             .collect::<Vec<_>>();
         assert_eq!(starts, [uuid(trigger), uuid(held)], "{case}");
+    }
+}
+
+/// Each P/D request's first decode token reaches the decode placement once, at the time the
+/// report records it; an aggregated replay sends none.
+#[test]
+fn decode_first_token_reports_each_first_decode_token_once() {
+    for (backend, disagg) in CASES {
+        for (scenario, num_gpu_blocks, requests) in [
+            ("warm-prefix", 64, warm_prefix_requests()),
+            ("pressure", 14, pressure_requests()),
+        ] {
+            let case = format!("{backend:?} disagg={disagg} {scenario}");
+            let (report, _, tokens) =
+                run_with_tokens(spec(backend, disagg, num_gpu_blocks, requests), false);
+            if !disagg {
+                assert!(tokens.is_empty(), "{case}: {tokens:?}");
+                continue;
+            }
+            for record in &report.per_request {
+                let id = uuid(record);
+                let seen = tokens
+                    .iter()
+                    .filter(|(_, request_id, _)| *request_id == id)
+                    .collect::<Vec<_>>();
+                let [(stage, _, now_ms)] = seen[..] else {
+                    panic!("{case} {:?}: {seen:?}", record.request_id);
+                };
+                assert_eq!(*stage, WorkerStage::Decode, "{case}");
+                assert_eq!(Some(*now_ms), record.first_token_ms, "{case}");
+            }
+        }
     }
 }

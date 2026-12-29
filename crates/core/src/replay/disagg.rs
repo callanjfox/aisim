@@ -2596,6 +2596,12 @@ where
             if let Some(telemetry) = &mut self.telemetry {
                 telemetry.on_output_token(self.now_ms, received_ms);
             }
+            let state = self.state_mut(signal.uuid)?;
+            if !state.decode_first_token {
+                state.decode_first_token = true;
+                self.decode_placement
+                    .decode_first_token(signal.uuid, self.now_ms)?;
+            }
         }
         if !signal.completed {
             return Ok(());

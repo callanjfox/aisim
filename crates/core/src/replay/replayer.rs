@@ -227,6 +227,12 @@ where
             .map_err(placement_boundary)
     }
 
+    fn decode_first_token(&mut self, request_id: Uuid, now_ms: f64) -> AnyResult<()> {
+        self.0
+            .decode_first_token(request_id, now_ms)
+            .map_err(placement_boundary)
+    }
+
     fn pending_count(&self) -> usize {
         self.0.pending_count()
     }
