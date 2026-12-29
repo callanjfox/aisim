@@ -1230,6 +1230,8 @@ def _worker_engine_args(
         transfer = engine.kv_transfer
         if transfer.bandwidth_gb_per_second is not None:
             payload["kv_transfer_bandwidth"] = transfer.bandwidth_gb_per_second
+        if transfer.latency_ms:
+            payload["kv_transfer_latency_ms"] = transfer.latency_ms
         payload["kv_transfer_timing_mode"] = transfer.timing_mode
     if backend == "sglang" and isinstance(worker, HostWorkerPredictionConfig):
         payload.update(

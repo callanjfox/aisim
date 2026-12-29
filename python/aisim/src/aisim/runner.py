@@ -927,7 +927,7 @@ def _materialize_engine_execution_spec(
                 "initial_workers": _positive_int(deployment.num_decode_workers, "num_decode_workers"),
                 "startup_delay_ms": _startup_delay_ms(raw_decode),
             },
-            "handoff_latency_ms": 0.0,
+            "handoff_latency_ms": _handoff_latency_ms(raw_prefill),
         }
     else:
         raise ValueError(f"engine replay deployment_mode must be 'agg' or 'disagg', got {deployment_mode!r}")
@@ -1171,6 +1171,11 @@ def _required_engine_args(payload: dict[str, JSONValue] | None, role: str) -> di
     if payload is None:
         raise ValueError(f"ReplaySpec is missing {role} engine arguments")
     return dict(payload)
+
+
+def _handoff_latency_ms(raw_prefill: Mapping[str, JSONValue]) -> float:
+    """Fixed time every prefill-to-decode hand-off takes on top of its size-based transfer."""
+    return _nonnegative_time(raw_prefill.get("kv_transfer_latency_ms", 0.0), "kv_transfer_latency_ms")
 
 
 def _startup_delay_ms(payload: Mapping[str, JSONValue]) -> float:
@@ -1552,6 +1557,7 @@ def _materialize_engine_role(
             )
     role_config.pop("worker_type", None)
     role_config.pop("startup_time", None)
+    role_config.pop("kv_transfer_latency_ms", None)
     load_balance_method = role_config.pop("load_balance_method", None)
     nested = role_config.get("rank")
     if isinstance(nested, Mapping) and "load_balance_method" in nested:

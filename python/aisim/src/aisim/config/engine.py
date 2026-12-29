@@ -1053,6 +1053,7 @@ class WorkersPredictionConfig(StrictModel):
 class KvTransferConfig(StrictModel):
     bytes_per_token: KvBytesPerToken = "auto"
     bandwidth_gb_per_second: PositiveFloat | None = None
+    latency_ms: NonNegativeFloat = 0.0
     timing_mode: Literal["full_prompt", "destination_missing"] = "destination_missing"
 
 

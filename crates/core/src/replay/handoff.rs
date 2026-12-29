@@ -272,12 +272,20 @@ impl HandoffCoordinatorCore {
     }
 
     /// How long after the source is held its KV can start to move: the time
-    /// its last forward still spends in later pipeline stages (zero before the
-    /// source is held).
-    pub(crate) fn pipeline_fill_ms(&self) -> f64 {
-        self.source
-            .transfer_timing
-            .map_or(0.0, |timing| timing.pipeline_fill_ms)
+    /// its last forward still spends in later pipeline stages, plus the fixed
+    /// hand-off latency when the transfer also has a size-based time (zero
+    /// before the source is held). Neither is link work. An unpriced transfer
+    /// carries the fixed latency as its own delay instead.
+    pub(crate) fn transfer_ready_delay_ms(&self) -> f64 {
+        self.source.transfer_timing.map_or(0.0, |timing| {
+            let priced = timing.delay_ms(0).is_some();
+            timing.pipeline_fill_ms
+                + if priced {
+                    self.fallback_transfer_delay_ms
+                } else {
+                    0.0
+                }
+        })
     }
 
     pub fn new_with_fallback(
@@ -660,6 +668,46 @@ mod tests {
             HandoffAction::StartTransfer { delay_ms, .. } => delay_ms,
             action => panic!("expected transfer action, got {action:?}"),
         }
+    }
+
+    #[test]
+    fn fixed_latency_delays_a_priced_transfer_without_link_work() {
+        let priced = HandoffTransferTiming {
+            mode: TransferTimingMode::FullPrompt,
+            full_prompt_tokens: 10,
+            kv_bytes_per_token: Some(1_000_000),
+            state_bytes: 0,
+            bandwidth_gb_s: Some(1.0),
+            pipeline_fill_ms: 2.0,
+        };
+        let ready = |timing, fixed_ms| {
+            let handoff_id = HandoffId::new(Uuid::from_u128(1));
+            let mut coordinator = HandoffCoordinatorCore::new_with_fallback(
+                handoff_id,
+                HandoffOrder::SourceFirst,
+                fixed_ms,
+            );
+            assert_eq!(coordinator.transfer_ready_delay_ms(), 0.0);
+            let submit = coordinator.start().unwrap().remove(0);
+            coordinator
+                .on_action_outcome(submit.id, HandoffActionOutcome::Submitted)
+                .unwrap();
+            coordinator
+                .on_fact(HandoffFact::SourceHeld {
+                    handoff_id,
+                    transfer_timing: timing,
+                })
+                .unwrap();
+            coordinator.transfer_ready_delay_ms()
+        };
+        assert_eq!(start_transfer_delay(priced, 7.5), 10.0);
+        assert_eq!(ready(priced, 7.5), 9.5);
+        assert_eq!(ready(priced, 0.0), 2.0);
+        let unpriced = HandoffTransferTiming {
+            bandwidth_gb_s: None,
+            ..priced
+        };
+        assert_eq!(ready(unpriced, 7.5), 2.0, "it is the transfer delay itself");
     }
 
     #[test]

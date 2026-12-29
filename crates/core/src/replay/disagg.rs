@@ -871,9 +871,9 @@ impl DisaggFlowState {
         let state = self.state(uuid)?;
         let handoff_id = state.handoff_id;
         let ranks = (state.prefill_worker_idx(), state.decode_worker_idx());
-        // A PP prefill's later stages are compute, not link work: the KV
-        // occupies the shared links only once they finish.
-        let ready_ms = now_ms + state.coordinator.pipeline_fill_ms();
+        // A PP prefill's later stages and the fixed hand-off latency are not
+        // link work: the KV occupies the shared links only once they finish.
+        let ready_ms = now_ms + state.coordinator.transfer_ready_delay_ms();
         if delay_ms > 0.0 || ready_ms > now_ms {
             let Some(links) = &mut self.links else {
                 return Ok(TransferStart::Scheduled(ScheduledTransfer {

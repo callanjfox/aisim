@@ -19,6 +19,8 @@ engine:
     timing_mode: destination_missing
 ```
 
+A measured hand-off that takes, say, 110 ms even for a small prompt is `latency_ms: 110`.
+
 Omitting `kv_transfer` is the same as `{}`: the transfer happens with no delay.
 A native ReplaySpec or Sweeper search space whose prefill rank sets a positive
 `kv_transfer_bandwidth` without `kv_transfer_bytes_per_token` is rejected; the
@@ -30,6 +32,7 @@ YAML above always resolves the bytes.
 |---|---|---|---|
 | `engine.kv_transfer.bytes_per_token` | `auto` | fixed | Positive integer or `auto`. Bytes moved per prompt token. `auto` derives it from the model and the prefill role's TP/PP/MoE shape. For DeepSeek V4 it is the per-token share of vLLM's padded `fp8_ds_mla` pool row, which holds the compressed KV and indexer keys, not the dense per-layer formula; without `state_cache` the transfer leaves out V4's sliding-window KV and compressor state (about 26 MB per request for V4 Flash at TP8). It can differ from either worker's `kv_cache.bytes_per_token`. With `state_cache`, `auto` uses the prefill role's resolved `kv_cache.bytes_per_token`. Without it, an `fpm_profile` supplies its selected deployment's `kv_bytes_per_token`, which takes precedence over the model estimate, DeepSeek V4 included. |
 | `engine.kv_transfer.bandwidth_gb_per_second` | `null` | fixed | Positive, in decimal GB/s. Bandwidth of each prefill rank's sending link and each decode rank's receiving link; concurrent transfers [share them](#link-sharing). `null` means no transfer delay, not a zero-bandwidth link. |
+| `engine.kv_transfer.latency_ms` | `0` | fixed | Non-negative, in milliseconds. Fixed time every hand-off takes before its KV starts to move, whatever the prompt size. It is added to the size-based time and does not occupy the links; without a bandwidth it is the whole transfer delay. Not supported with an AFD role. |
 | `engine.kv_transfer.timing_mode` | `destination_missing` | fixed | `destination_missing` charges prompt KV absent from the chosen decode worker's cache; SGLang bills whole uncached pages, including unused tail slots. `full_prompt` charges the logical prompt length without page rounding. |
 
 All fields accept only concrete values; `recommend` does not search them.
