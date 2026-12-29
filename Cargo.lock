@@ -33,7 +33,7 @@ dependencies = [
 
 [[package]]
 name = "aisim-core"
-version = "0.15.0"
+version = "0.15.0-dev.202612010000000115"
 dependencies = [
  "anyhow",
  "arrow-array",
