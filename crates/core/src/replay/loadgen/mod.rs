@@ -11,6 +11,7 @@ mod profile;
 mod snapshot;
 mod trace;
 mod types;
+mod users;
 mod weka;
 #[cfg(any(feature = "python", test))]
 mod weka_lengths;
@@ -51,6 +52,11 @@ pub use types::{
     SessionPartitionSpec, SessionTrace, SyntheticImages, SyntheticTraceSpec, Trace,
     TraceFileFormat, TurnTrace, ValidatedAgenticGraph, effective_replay_key,
     output_replay_id_annotation,
+};
+pub use users::{
+    AgenticUsers, CLIENT_METADATA_KEY, COMPACTED_HEADER, ClientHints, ClientSpec, Compactions,
+    HintValues, NodeHintValues, UserClient, UsersCorpus, client_dry_run_dump, load_compactions,
+    load_hint_values,
 };
 pub(crate) use weka::load_weka_agentic_graph_cached;
 pub use weka::{

@@ -179,6 +179,9 @@ struct AgenticState {
     lifecycle: Vec<AgenticLifecycleRecord>,
     next_lifecycle_ordinal: u64,
     last_runtime_feedback_at_ms: Option<f64>,
+    // Users runs (`WorkloadDriver::new_agentic_users`): lanes whose play finished, with the time
+    // and whether it failed; the driver starts each user's next entry. `None` otherwise.
+    users_released: Option<Vec<(usize, f64, bool)>>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -335,6 +338,10 @@ enum PromptTokens {
         source_index: usize,
         slot: u64,
     },
+    // A users-run copy's prompt, built from its template at dispatch.
+    Users {
+        input_length: usize,
+    },
 }
 
 impl PromptTokens {
@@ -348,9 +355,9 @@ impl PromptTokens {
 
     fn input_length(&self) -> usize {
         match self {
-            Self::Deferred { input_length, .. } | Self::Snapshot { input_length, .. } => {
-                *input_length
-            }
+            Self::Deferred { input_length, .. }
+            | Self::Snapshot { input_length, .. }
+            | Self::Users { input_length } => *input_length,
         }
     }
 
@@ -360,7 +367,7 @@ impl PromptTokens {
                 input_length,
                 hash_ids,
             } => (*input_length, std::mem::take(hash_ids)),
-            Self::Snapshot { .. } => {
+            Self::Snapshot { .. } | Self::Users { .. } => {
                 unreachable!("trace turns must retain their deferred representation")
             }
         }
@@ -529,6 +536,10 @@ impl AgenticState {
         event: AgenticLifecycleEventKind,
         status: Option<ReplayTerminalStatus>,
     ) {
+        // A users run's lifecycle grows with every copy; it keeps no transcript.
+        if self.users_released.is_some() {
+            return;
+        }
         let ordinal = self.next_lifecycle_ordinal;
         self.next_lifecycle_ordinal = self
             .next_lifecycle_ordinal
@@ -866,6 +877,10 @@ impl AgenticState {
         };
         debug_assert_eq!(self.lanes[lane_index].active_play, Some(play_index));
         self.lanes[lane_index].active_play = None;
+        if let Some(released) = &mut self.users_released {
+            released.push((lane_index, now_ms, self.plays[play_index].failed));
+            return;
+        }
         if self.next_pending_play >= self.plays.len() {
             return;
         }
@@ -955,6 +970,7 @@ pub struct WorkloadDriver {
     in_flight: FxHashMap<Uuid, InFlightTurn>,
     agentic_settling: FxHashMap<Uuid, usize>,
     ready_sessions: BinaryHeap<ReadySession>,
+    users: Option<Box<super::users::UsersRuntime>>,
 }
 
 impl WorkloadDriver {
@@ -2249,6 +2265,7 @@ impl WorkloadDriver {
             lifecycle: Vec::new(),
             next_lifecycle_ordinal: 0,
             last_runtime_feedback_at_ms: None,
+            users_released: None,
         };
         // No lane activation may renormalize the restored initial timers.
         let mut ready_sessions = BinaryHeap::new();
@@ -2285,6 +2302,7 @@ impl WorkloadDriver {
             output_stream: SyntheticOutputStream::new(),
             in_flight: FxHashMap::default(),
             agentic_settling: FxHashMap::default(),
+            users: None,
             ready_sessions,
         })
     }
@@ -2599,6 +2617,7 @@ impl WorkloadDriver {
             lifecycle: Vec::new(),
             next_lifecycle_ordinal: 0,
             last_runtime_feedback_at_ms: None,
+            users_released: None,
         };
         let mut ready_sessions = BinaryHeap::new();
         if state.lanes.is_empty() {
@@ -2643,6 +2662,7 @@ impl WorkloadDriver {
             output_stream: SyntheticOutputStream::new(),
             in_flight: FxHashMap::default(),
             agentic_settling: FxHashMap::default(),
+            users: None,
             ready_sessions,
         })
     }
@@ -2769,6 +2789,7 @@ impl WorkloadDriver {
             output_stream: SyntheticOutputStream::new(),
             in_flight: FxHashMap::default(),
             agentic_settling: FxHashMap::default(),
+            users: None,
             ready_sessions,
         };
         if let SchedulingPolicy::Concurrency(state) = &mut driver.policy {
@@ -2907,6 +2928,9 @@ impl WorkloadDriver {
             return;
         };
         self.apply_resolution(resolution, now_ms);
+        if let Err(error) = self.users_refill() {
+            tracing::error!(%error, "users run could not start a user's next play");
+        }
     }
 
     pub fn pop_ready(&mut self, now_ms: f64, limit: usize) -> Vec<ReadyTurn> {
@@ -2946,7 +2970,12 @@ impl WorkloadDriver {
             let Some(ready_session) = self.ready_sessions.pop() else {
                 break;
             };
-            if ready_session.ready_at_ms > now_ms {
+            if ready_session.ready_at_ms > now_ms
+                || self
+                    .users
+                    .as_ref()
+                    .is_some_and(|users| ready_session.ready_at_ms >= users.horizon_ms())
+            {
                 self.ready_sessions.push(ready_session);
                 break;
             }
@@ -2994,9 +3023,18 @@ impl WorkloadDriver {
                 continue;
             };
             let request_uuid = self.request_uuid(session_index, turn_index);
-            let agentic_identity = match &self.policy {
-                SchedulingPolicy::Agentic(state) => Some(state.identities[session_index].clone()),
-                SchedulingPolicy::Trace | SchedulingPolicy::Concurrency(_) => None,
+            let mut client_metadata = None;
+            let agentic_identity = if self.users.is_some() {
+                let (identity, client) = self.users_prepare_dispatch(session_index);
+                client_metadata = client;
+                Some(identity)
+            } else {
+                match &self.policy {
+                    SchedulingPolicy::Agentic(state) => {
+                        Some(state.identities[session_index].clone())
+                    }
+                    SchedulingPolicy::Trace | SchedulingPolicy::Concurrency(_) => None,
+                }
             };
             let session = &mut self.sessions[session_index];
             let turn = &mut session.turns[turn_index];
@@ -3015,7 +3053,7 @@ impl WorkloadDriver {
                     metadata: if live_warmup {
                         serde_json::json!({"agentic_phase": "warmup"})
                     } else {
-                        serde_json::Value::Null
+                        client_metadata.take().unwrap_or(serde_json::Value::Null)
                     },
                     prompt_token_source: ReplayPromptTokenSource::Materialized,
                     agentic: agentic_identity,
@@ -3465,6 +3503,7 @@ impl WorkloadDriver {
         }
         let node_index = resolution.session_index;
         self.apply_resolution(resolution, now_ms);
+        self.users_refill()?;
         if let Some(profile) = &mut self.agentic_profile {
             let SchedulingPolicy::Agentic(state) = &mut self.policy else {
                 unreachable!()
@@ -3507,7 +3546,11 @@ impl WorkloadDriver {
         let Some(node_index) = self.agentic_settling.remove(&request_uuid) else {
             bail!("agentic request {request_uuid} became quiescent before its causal terminal");
         };
-        state.on_node_quiescent(node_index, now_ms)
+        state.on_node_quiescent(node_index, now_ms)?;
+        if self.users.is_some() {
+            self.users_free_if_settled(node_index);
+        }
+        Ok(())
     }
 
     fn validate_turn_resolution(
@@ -3699,6 +3742,14 @@ impl WorkloadDriver {
                 self.ready_sessions.pop();
                 continue;
             }
+            // A users run dispatches nothing at or after its horizon.
+            if self
+                .users
+                .as_ref()
+                .is_some_and(|users| ready_session.ready_at_ms >= users.horizon_ms())
+            {
+                return control_ms;
+            }
             return Some(control_ms.map_or(ready_session.ready_at_ms, |control| {
                 control.min(ready_session.ready_at_ms)
             }));
@@ -3706,6 +3757,19 @@ impl WorkloadDriver {
     }
 
     pub fn is_drained(&self) -> bool {
+        if let Some(users) = &self.users {
+            // Requests not yet ready at the horizon never run; blocked ones wait on work that is
+            // in flight or ready.
+            return self.in_flight.is_empty()
+                && self.agentic_settling.is_empty()
+                && self.ready_sessions.peek().is_none_or(|ready| {
+                    let session = &self.sessions[ready.session_index];
+                    ready.ready_at_ms >= users.horizon_ms()
+                        || session.in_flight.is_some()
+                        || session.next_turn_index != ready.turn_index
+                        || session.next_ready_at_ms != Some(ready.ready_at_ms)
+                });
+        }
         if let Some(preparation) = &self.agentic_preparation {
             match preparation.transition() {
                 None => return false,
@@ -3764,6 +3828,10 @@ impl WorkloadDriver {
         let SchedulingPolicy::Agentic(state) = &self.policy else {
             return None;
         };
+        // A users run frees each copy when it settles; it reports no per-play outcomes.
+        if self.users.is_some() {
+            return None;
+        }
         Some(state.play_outcomes(&self.sessions))
     }
 
@@ -3791,6 +3859,285 @@ impl WorkloadDriver {
                 })
                 .collect(),
         })
+    }
+}
+
+/// Closed-loop users (`super::users`): copies of play templates started per user, freed when settled.
+impl WorkloadDriver {
+    /// A users run: one lane per user, each starting its first schedule entry at time 0.
+    pub fn new_agentic_users(
+        users: super::users::AgenticUsers,
+        engine_block_size: usize,
+        include_replay_hashes: bool,
+    ) -> Result<Self> {
+        if engine_block_size == 0 {
+            bail!("engine_block_size must be greater than 0");
+        }
+        let engine_block_size_u32 =
+            u32::try_from(engine_block_size).context("engine_block_size does not fit in u32")?;
+        let lanes = users.plans.len();
+        let trace_block_size = users.corpus.block_size;
+        let state = AgenticState {
+            compressed_warmup_timing: false,
+            identities: Vec::new(),
+            node_states: Vec::new(),
+            remaining_dependencies: Vec::new(),
+            authored_not_before_ms: Vec::new(),
+            ready_after_ms: Vec::new(),
+            dispatch_dependents: Vec::new(),
+            completion_dependents: Vec::new(),
+            node_to_play: Vec::new(),
+            plays: Vec::new(),
+            ready_nodes: Vec::new(),
+            finished_unscanned: false,
+            warmup_finished_unscanned: false,
+            lanes: (0..lanes)
+                .map(|_| AgenticLaneState { active_play: None })
+                .collect(),
+            next_pending_play: 0,
+            lifecycle: Vec::new(),
+            next_lifecycle_ordinal: 0,
+            last_runtime_feedback_at_ms: None,
+            users_released: Some(Vec::new()),
+        };
+        let mut driver = Self {
+            policy: SchedulingPolicy::Agentic(Box::new(state)),
+            prompt_mode: PromptMode::Full,
+            emit_session_metadata: true,
+            trace_block_size,
+            engine_block_size: engine_block_size_u32,
+            include_replay_hashes,
+            agentic_graph_identity: None,
+            agentic_replay_context: None,
+            agentic_snapshots: None,
+            agentic_preparation: None,
+            agentic_profile: None,
+            agentic_speedup: 1.0,
+            sessions: Vec::new(),
+            in_flight: FxHashMap::default(),
+            agentic_settling: FxHashMap::default(),
+            ready_sessions: BinaryHeap::new(),
+            output_stream: SyntheticOutputStream::new(),
+            users: Some(Box::new(super::users::UsersRuntime::new(users))),
+        };
+        for user in 0..lanes {
+            driver.users_start_next(user, 0.0)?;
+        }
+        Ok(driver)
+    }
+
+    /// Starts user `user`'s next schedule entry at `start_ms` (its roots become ready then), unless
+    /// the user has none left or the start is at or past the horizon. An empty template is skipped.
+    /// In a timed run an entry starts no earlier than its `at_s`, is skipped when it would start at
+    /// or after its `until_s`, and its held nodes are not ready before their times.
+    fn users_start_next(&mut self, user: usize, mut start_ms: f64) -> Result<()> {
+        let users = self.users.as_mut().expect("users run");
+        if start_ms >= users.horizon_ms() {
+            return Ok(());
+        }
+        let corpus = Arc::clone(&users.spec.corpus);
+        let (position, template_index, holds) = loop {
+            let position = users.next_entry[user];
+            let Some(&template_index) = users.spec.plans[user].get(position) else {
+                if !users.spec.left_for_good(user) {
+                    users.users_out_of_entries += 1;
+                    tracing::warn!(
+                        user,
+                        position,
+                        "users run: a user ran out of schedule entries"
+                    );
+                }
+                return Ok(());
+            };
+            users.next_entry[user] += 1;
+            let mut holds = Vec::new();
+            if let Some(timing) = users.spec.entry_timing(user, position) {
+                let start = start_ms.max(timing.at_ms);
+                if timing.until_ms.is_some_and(|until| start >= until) {
+                    continue;
+                }
+                if start >= users.horizon_ms() {
+                    return Ok(());
+                }
+                start_ms = start;
+                holds.clone_from(&timing.holds);
+            }
+            if !corpus.templates[template_index].nodes.is_empty() {
+                break (position, template_index, holds);
+            }
+        };
+        let template = &corpus.templates[template_index];
+        let token_base = users.reserve_tokens(template_index)?;
+        let SchedulingPolicy::Agentic(state) = &mut self.policy else {
+            unreachable!("users runs are agentic")
+        };
+        let node_offset = self.sessions.len();
+        let play_index = state.plays.len();
+        let count = template.nodes.len();
+        for (k, node) in template.nodes.iter().enumerate() {
+            let ordinal = u128::try_from(node_offset + k + 1)?;
+            self.sessions.push(SessionRuntime {
+                session_id: String::new(),
+                turns: vec![TurnRuntime {
+                    request_id: None,
+                    play_id: None,
+                    replay_key: None,
+                    prompt_tokens: PromptTokens::Users {
+                        input_length: node.input_length,
+                    },
+                    max_output_tokens: node.output_length,
+                    output_token_ids: None,
+                    delay_after_previous_ms: 0.0,
+                    priority: 0,
+                    strict_priority: 0,
+                    policy_class: None,
+                    synthetic_session_id: false,
+                    images: Vec::new(),
+                    deterministic_request_id: Some(Uuid::from_u128(ordinal)),
+                    output_stream_offset: None,
+                }],
+                cumulative_tokens: Vec::new(),
+                cumulative_hashes: ReplayRequestHashes::default(),
+                next_turn_index: 0,
+                next_ready_at_ms: None,
+                in_flight: None,
+            });
+            state.node_states.push(AgenticNodeState::Blocked);
+            state.remaining_dependencies.push(node.dependencies.len());
+            state.authored_not_before_ms.push(node.not_before_ms);
+            state.ready_after_ms.push(node.not_before_ms);
+            state.dispatch_dependents.push(Vec::new());
+            state.completion_dependents.push(Vec::new());
+            state.node_to_play.push(play_index);
+        }
+        for (k, node) in template.nodes.iter().enumerate() {
+            for dependency in &node.dependencies {
+                let source = node_offset + dependency.node as usize;
+                let edge = AgenticDependentEdge {
+                    target_node: node_offset + k,
+                    delay_ms: dependency.delay_ms,
+                };
+                if dependency.dispatch {
+                    state.dispatch_dependents[source].push(edge);
+                } else {
+                    state.completion_dependents[source].push(edge);
+                }
+            }
+        }
+        let copy = super::users::UserCopy {
+            user: u32::try_from(user)?,
+            position: u32::try_from(position)?,
+            template: u32::try_from(template_index)?,
+            token_base,
+            node_offset,
+            freed: false,
+        };
+        let mut play = AgenticPlayState::new(
+            format!("users:{}", super::users::UsersRuntime::key(&copy)),
+            (node_offset..node_offset + count).collect(),
+            template
+                .roots
+                .iter()
+                .map(|&r| node_offset + r as usize)
+                .collect(),
+        );
+        play.lane_index = Some(user);
+        state.plays.push(play);
+        state.ready_nodes.push(0);
+        state.lanes[user].active_play = Some(play_index);
+        users.copies.push(copy);
+        state.activate_play(
+            play_index,
+            start_ms,
+            &mut self.sessions,
+            &mut self.ready_sessions,
+        );
+        // Held nodes are not roots (validated), so they are still blocked: their dependencies
+        // release them no earlier than the hold.
+        for (node, until_ms) in holds {
+            let index = node_offset + node as usize;
+            state.ready_after_ms[index] = state.ready_after_ms[index].max(until_ms);
+        }
+        Ok(())
+    }
+
+    /// Starts the next entry of every user whose play finished since the last call.
+    fn users_refill(&mut self) -> Result<()> {
+        let Some(users) = &self.users else {
+            return Ok(());
+        };
+        let (cooldown_ms, loss_ms) = (users.spec.cooldown_ms, users.spec.loss_cooldown_ms);
+        let SchedulingPolicy::Agentic(state) = &mut self.policy else {
+            return Ok(());
+        };
+        let released = std::mem::take(state.users_released.as_mut().expect("users run"));
+        for (user, at_ms, failed) in released {
+            self.users_start_next(user, at_ms + if failed { loss_ms } else { cooldown_ms })?;
+        }
+        Ok(())
+    }
+
+    /// Builds a copy's request at dispatch: identity, prompt blocks and planned output.
+    fn users_prepare_dispatch(
+        &mut self,
+        session_index: usize,
+    ) -> (AgenticRuntimeIdentity, Option<serde_json::Value>) {
+        let users = self.users.as_ref().expect("users run");
+        let SchedulingPolicy::Agentic(state) = &self.policy else {
+            unreachable!("users runs are agentic")
+        };
+        let copy = users.copies[state.node_to_play[session_index]];
+        let node = session_index - copy.node_offset;
+        let identity = users.identity(&copy, node);
+        let client = users.client_metadata(&copy, node);
+        let hash_ids = users.hash_ids(&copy, node);
+        let session = &mut self.sessions[session_index];
+        session.session_id = identity.conversation_id.clone();
+        let turn = &mut session.turns[0];
+        turn.request_id = Some(identity.request_id.clone());
+        turn.play_id = Some(identity.play_id.clone());
+        let mut rng = StdRng::seed_from_u64(
+            SYNTHETIC_OUTPUT_SEED ^ (session_index as u64 + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15),
+        );
+        turn.output_token_ids = Some(planned_output_token_ids(
+            None,
+            turn.max_output_tokens,
+            &mut rng,
+        ));
+        turn.prompt_tokens = PromptTokens::Deferred {
+            input_length: turn.prompt_tokens.input_length(),
+            hash_ids,
+        };
+        (identity, client)
+    }
+
+    /// Frees a copy's nodes once its play has settled (client finished, every request quiescent).
+    fn users_free_if_settled(&mut self, node_index: usize) {
+        let SchedulingPolicy::Agentic(state) = &mut self.policy else {
+            return;
+        };
+        let play_index = state.node_to_play[node_index];
+        let users = self.users.as_mut().expect("users run");
+        let copy = &mut users.copies[play_index];
+        if copy.freed || !state.plays[play_index].quiescent {
+            return;
+        }
+        copy.freed = true;
+        let nodes = std::mem::take(&mut state.plays[play_index].nodes);
+        state.plays[play_index].root_nodes = Vec::new();
+        for index in nodes {
+            let session = &mut self.sessions[index];
+            session.session_id = String::new();
+            session.turns = Vec::new();
+            session.next_ready_at_ms = None;
+            state.dispatch_dependents[index] = Vec::new();
+            state.completion_dependents[index] = Vec::new();
+        }
+    }
+
+    /// Users that ran out of schedule entries before the horizon (users runs only).
+    pub fn users_out_of_entries(&self) -> Option<usize> {
+        self.users.as_ref().map(|users| users.users_out_of_entries)
     }
 }
 
@@ -3913,7 +4260,9 @@ mod tests {
             .iter()
             .map(|session| match &session.turns[0].prompt_tokens {
                 PromptTokens::Deferred { hash_ids, .. } => hash_ids.clone(),
-                PromptTokens::Snapshot { .. } => panic!("agentic prompts stay deferred"),
+                PromptTokens::Snapshot { .. } | PromptTokens::Users { .. } => {
+                    panic!("agentic prompts stay deferred")
+                }
             })
             .collect();
         assert_eq!(
