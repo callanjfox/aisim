@@ -142,6 +142,18 @@ where
             .observe_scheduler_load(scheduler_id, tokens, requests, now_ms);
     }
 
+    fn wants_engine_gauges(&self) -> bool {
+        self.0.wants_engine_gauges()
+    }
+
+    fn engine_gauges(
+        &mut self,
+        gauges: &[crate::replay::ReplaySchedulerMetricsSnapshot],
+        now_ms: f64,
+    ) {
+        self.0.engine_gauges(gauges, now_ms)
+    }
+
     fn cancel_pending(&mut self, request_id: Uuid) -> bool {
         self.0.cancel_pending(request_id)
     }

@@ -275,6 +275,22 @@ pub trait PlacementPolicy<Request> {
     fn next_wakeup_ms(&self) -> Option<f64> {
         None
     }
+    /// Whether the policy reads the engines' own gauges (each rank's active and total blocks,
+    /// running and waiting requests) through [`Self::engine_gauges`].
+    /// Off by default: replay then neither tracks nor sends them.
+    fn wants_engine_gauges(&self) -> bool {
+        false
+    }
+    /// The engines' gauges as of their last command or pass, sent before each `place`, `observe`
+    /// and `advance_clock` when [`Self::wants_engine_gauges`]. In disaggregated replay each
+    /// placement that wants them is sent both pools' gauges in one list, prefill ranks under their
+    /// worker id and decode ranks offset by `DECODE_POOL_WORKER_BASE`.
+    fn engine_gauges(
+        &mut self,
+        _gauges: &[crate::replay::ReplaySchedulerMetricsSnapshot],
+        _now_ms: f64,
+    ) {
+    }
     fn cancel_pending(&mut self, request_id: Uuid) -> bool;
     /// Discard all request state, including tentative placement state when
     /// cancellation precedes engine dispatch.

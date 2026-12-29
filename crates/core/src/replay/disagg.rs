@@ -139,6 +139,11 @@ impl HandoffConformanceCapture {
     }
 }
 
+/// Decode ranks are reported to the placement policies with their worker id offset by this base,
+/// because both pools number their workers from 0 and a policy tells the pools apart by it (see
+/// `PlacementPolicy::pass_metrics` and `PlacementPolicy::engine_gauges`).
+pub const DECODE_POOL_WORKER_BASE: usize = 1 << 20;
+
 enum ActionExecution {
     Applied,
     WaitingForWorker {
@@ -1133,6 +1138,9 @@ where
     /// above. Only the planner consumes them, so the plain `run()` path leaves this
     /// `false`.
     collect_fpm: bool,
+    /// Which placements read the engines' gauges (`PlacementPolicy::wants_engine_gauges`),
+    /// (prefill, decode). Either one turns on gauge tracking in both pools' engines.
+    engine_gauges: (bool, bool),
     drive_started: bool,
     drive_finalized: bool,
     profile_observers_started: bool,
@@ -1224,14 +1232,14 @@ where
         let decode_dp_size = decode_factory.dp_size();
         let prefill_gpus = prefill_factory.gpus_per_worker()?;
         let decode_gpus = decode_factory.gpus_per_worker()?;
-        let prefill_engine = EngineComponent::<Observation>::new_with_factory(
+        let mut prefill_engine = EngineComponent::<Observation>::new_with_factory(
             SimulationWorkerStage::Prefill,
             EnginePassMode::Hidden,
             prefill_factory,
             config.num_prefill_workers,
             config.prefill_startup_time_ms(),
         )?;
-        let decode_engine = EngineComponent::<Observation>::new_with_factory(
+        let mut decode_engine = EngineComponent::<Observation>::new_with_factory(
             SimulationWorkerStage::Decode,
             EnginePassMode::Visible,
             decode_factory,
@@ -1244,6 +1252,18 @@ where
             decode_dp_size,
             decode_engine.active_topology(),
         )?;
+
+        // As in aggregated replay, rank gauges are tracked only for a policy that
+        // reads them. Tracking adds no telemetry output: samples are published only with a
+        // telemetry observer installed.
+        let engine_gauges = (
+            prefill_placement.wants_engine_gauges(),
+            decode_placement.wants_engine_gauges(),
+        );
+        if engine_gauges.0 || engine_gauges.1 {
+            prefill_engine.enable_telemetry();
+            decode_engine.enable_telemetry();
+        }
 
         // Record each pool's GPUs/worker from its engine parallelism so the
         // report can express GPU-hours from the mocker's own config.
@@ -1284,6 +1304,7 @@ where
             telemetry: None,
             telemetry_capture: None,
             collect_fpm: false,
+            engine_gauges,
             drive_started: false,
             drive_finalized: false,
             profile_observers_started: false,
@@ -1789,12 +1810,41 @@ where
         Ok(())
     }
 
+    /// Hand the placements that read them both pools' engine gauges (active and total blocks,
+    /// running and waiting requests), as of each engine's last command or
+    /// pass. Prefill ranks keep their worker id; decode ranks are offset by
+    /// `DECODE_POOL_WORKER_BASE`, as `pass_metrics` does, so one list covers both pools. Sent before
+    /// each `place`, `observe` and `advance_clock`, as aggregated replay sends its gauges.
+    fn send_engine_gauges(&mut self) {
+        let (prefill_reads, decode_reads) = self.engine_gauges;
+        if !prefill_reads && !decode_reads {
+            return;
+        }
+        let mut gauges = self.prefill_engine.telemetry_gauges_snapshot();
+        gauges.extend(
+            self.decode_engine
+                .telemetry_gauges_snapshot()
+                .into_iter()
+                .map(|mut gauge| {
+                    gauge.worker_id += DECODE_POOL_WORKER_BASE;
+                    gauge
+                }),
+        );
+        if prefill_reads {
+            self.prefill_placement.engine_gauges(&gauges, self.now_ms);
+        }
+        if decode_reads {
+            self.decode_placement.engine_gauges(&gauges, self.now_ms);
+        }
+    }
+
     fn route_prefill(&mut self, uuid: Uuid, action: IssuedHandoffAction) -> Result<()> {
         self.state_mut(uuid)?.phase = DisaggPhase::QueuedPrefill;
         self.state_mut(uuid)?.select_prefill_dp_rank()?;
         let metadata =
             Metadata::from_hashes(self.state_mut(uuid)?.take_replay_hashes()).for_prefill();
         let session_id = self.state(uuid)?.session_id().map(str::to_owned);
+        self.send_engine_gauges();
         let request = self.flow.state(uuid)?.request_payload()?;
         let effects = self
             .prefill_placement
@@ -1848,6 +1898,7 @@ where
         // vLLM has already materialized at prefill worker submission.
         self.state_mut(uuid)?.materialize_original_request()?;
         let session_id = self.state(uuid)?.session_id().map(str::to_owned);
+        self.send_engine_gauges();
         let request = self.flow.state(uuid)?.request_payload()?;
         let effects = self.decode_placement.place(
             request,
@@ -2413,6 +2464,7 @@ where
                 |encoder| Observation::encode_kv_ingest(&events, encoder),
             )?;
         }
+        self.send_engine_gauges();
         let placements = self.prefill_placement.observe(events, self.now_ms)?;
         self.dispatch_prefill_placements(placements)
     }
@@ -2452,6 +2504,7 @@ where
                 |encoder| Observation::encode_kv_ingest(&events, encoder),
             )?;
         }
+        self.send_engine_gauges();
         let placements = self.decode_placement.observe(events, self.now_ms)?;
         self.dispatch_decode_placements(placements)
     }
@@ -3165,6 +3218,7 @@ where
             // request to an idle prefill worker at this same timestamp.
             let mut changed = settle(self)?;
             changed |= self.prune_stale_transfer_events();
+            self.send_engine_gauges();
             let prefill = self.prefill_placement.advance_clock(self.now_ms)?;
             let decode = self.decode_placement.advance_clock(self.now_ms)?;
             changed |= !prefill.is_empty() || !decode.is_empty();

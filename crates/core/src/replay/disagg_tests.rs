@@ -4565,3 +4565,205 @@ fn prefill_placement_receives_replay_hashes_in_both_handoff_orders(
     .unwrap();
     assert_eq!(*seen.borrow(), expected);
 }
+/// Round-robin placement that reads the engine gauges and records every snapshot it is sent.
+struct GaugeRecordingPlacement {
+    inner: PoolRoundRobinPlacement<()>,
+    seen: Rc<RefCell<Vec<crate::replay::ReplaySchedulerMetricsSnapshot>>>,
+}
+
+impl PlacementPolicy<ReplayRequestPayload> for GaugeRecordingPlacement {
+    type Metadata = ();
+    type Observation = ();
+
+    fn place(
+        &mut self,
+        request: &ReplayRequestPayload,
+        metadata: (),
+        session_id: Option<String>,
+        now_ms: f64,
+    ) -> anyhow::Result<PlacementEffects> {
+        PlacementPolicy::<ReplayRequestPayload>::place(
+            &mut self.inner,
+            request,
+            metadata,
+            session_id,
+            now_ms,
+        )
+    }
+
+    fn observe(&mut self, events: (), now_ms: f64) -> anyhow::Result<Vec<Placement>> {
+        PlacementPolicy::<ReplayRequestPayload>::observe(&mut self.inner, events, now_ms)
+    }
+
+    fn cancel_pending(&mut self, request_id: Uuid) -> bool {
+        PlacementPolicy::<ReplayRequestPayload>::cancel_pending(&mut self.inner, request_id)
+    }
+
+    fn request_terminal(
+        &mut self,
+        request_id: Uuid,
+        now_ms: f64,
+    ) -> anyhow::Result<Vec<Placement>> {
+        PlacementPolicy::<ReplayRequestPayload>::request_terminal(
+            &mut self.inner,
+            request_id,
+            now_ms,
+        )
+    }
+
+    fn prefill_completed(
+        &mut self,
+        request_id: Uuid,
+        now_ms: f64,
+    ) -> anyhow::Result<Vec<Placement>> {
+        PlacementPolicy::<ReplayRequestPayload>::prefill_completed(
+            &mut self.inner,
+            request_id,
+            now_ms,
+        )
+    }
+
+    fn pending_count(&self) -> usize {
+        PlacementPolicy::<ReplayRequestPayload>::pending_count(&self.inner)
+    }
+
+    fn worker_ready(
+        &mut self,
+        worker: WorkerTopology,
+        now_ms: f64,
+    ) -> anyhow::Result<Vec<Placement>> {
+        PlacementPolicy::<ReplayRequestPayload>::worker_ready(&mut self.inner, worker, now_ms)
+    }
+
+    fn worker_draining(
+        &mut self,
+        worker: WorkerTopology,
+        now_ms: f64,
+    ) -> anyhow::Result<Vec<Placement>> {
+        PlacementPolicy::<ReplayRequestPayload>::worker_draining(&mut self.inner, worker, now_ms)
+    }
+
+    fn worker_removed(
+        &mut self,
+        worker: WorkerTopology,
+        now_ms: f64,
+    ) -> anyhow::Result<Vec<Placement>> {
+        PlacementPolicy::<ReplayRequestPayload>::worker_removed(&mut self.inner, worker, now_ms)
+    }
+
+    fn topology_settled(&mut self, now_ms: f64) -> anyhow::Result<Vec<Placement>> {
+        PlacementPolicy::<ReplayRequestPayload>::topology_settled(&mut self.inner, now_ms)
+    }
+
+    fn wants_engine_gauges(&self) -> bool {
+        true
+    }
+
+    fn engine_gauges(
+        &mut self,
+        gauges: &[crate::replay::ReplaySchedulerMetricsSnapshot],
+        _now_ms: f64,
+    ) {
+        self.seen.borrow_mut().extend_from_slice(gauges);
+    }
+}
+
+/// Disaggregated replay sends the engine gauges of both pools, as aggregated replay sends its own:
+/// prefill ranks under their worker id, decode ranks offset by `DECODE_POOL_WORKER_BASE`. While
+/// decodes run, a decode rank reports blocks in use.
+#[test]
+fn disagg_sends_both_pools_engine_gauges() {
+    use crate::engine::{NativeHostOffloadConfig, TimingModelConfig};
+    let args = |worker_type| MockEngineArgs {
+        block_size: 4,
+        num_gpu_blocks: 16,
+        max_num_seqs: 4,
+        max_num_batched_tokens: 64,
+        enable_prefix_caching: true,
+        kv_cache_bytes_per_token: Some(250_000),
+        timing_model: TimingModelConfig::Fixed {
+            prefill_ms: 1.0,
+            decode_ms: 1.0,
+        },
+        native_host_offload: Some(NativeHostOffloadConfig::new(8).with_bandwidths(1.0, 1.0)),
+        worker_type,
+        ..Default::default()
+    };
+    let config = TestDisaggConfig {
+        prefill_args: args(WorkerType::Prefill),
+        decode_args: args(WorkerType::Decode),
+        prefill_dp_size: 1,
+        decode_dp_size: 1,
+        num_prefill_workers: 1,
+        num_decode_workers: 1,
+    };
+    let prompt = |id: u128, arrival_ms| DirectRequest {
+        tokens: (1..=9).map(|t| t + 100 * id as u32).collect(),
+        max_output_tokens: 6,
+        uuid: Some(Uuid::from_u128(id)),
+        arrival_timestamp_ms: Some(arrival_ms),
+        ..Default::default()
+    };
+    let pending =
+        crate::replay::normalize_trace_requests(vec![prompt(1, 0.0), prompt(2, 50.0)], 1.0)
+            .unwrap();
+    let prefill_seen = Rc::new(RefCell::new(Vec::new()));
+    let decode_seen = Rc::new(RefCell::new(Vec::new()));
+    let (p, d) = (Rc::clone(&prefill_seen), Rc::clone(&decode_seen));
+    let (collector, _) =
+        DisaggRuntimeImpl::<GaugeRecordingPlacement, NoEngineEvents, ()>::new_composed(
+            &config.runtime_config(false).unwrap(),
+            AdmissionQueue::new_requests(pending, ReplayMode::Trace),
+            false,
+            move |_, prefill_topology, _, decode_topology| {
+                Ok((
+                    GaugeRecordingPlacement {
+                        inner: PoolRoundRobinPlacement::new(prefill_topology),
+                        seen: p,
+                    },
+                    GaugeRecordingPlacement {
+                        inner: PoolRoundRobinPlacement::new(decode_topology),
+                        seen: d,
+                    },
+                ))
+            },
+        )
+        .unwrap()
+        .run()
+        .unwrap();
+    assert_eq!(collector.finish().request_counts.completed_requests, 2);
+
+    for seen in [&prefill_seen, &decode_seen] {
+        let seen = seen.borrow();
+        let (decode, prefill): (Vec<_>, Vec<_>) = seen
+            .iter()
+            .partition(|g| g.worker_id >= DECODE_POOL_WORKER_BASE);
+        assert!(!prefill.is_empty() && !decode.is_empty());
+        // One worker per pool: worker 0 in each, the decode one offset.
+        assert!(prefill.iter().all(|g| g.worker_id == 0));
+        assert!(
+            decode
+                .iter()
+                .all(|g| g.worker_id == DECODE_POOL_WORKER_BASE)
+        );
+        let values = |gauges: &[&crate::replay::ReplaySchedulerMetricsSnapshot]| {
+            gauges
+                .iter()
+                .map(|g| (g.total_blocks, g.active_blocks, g.running_requests))
+                .collect::<BTreeSet<_>>()
+        };
+        let (prefill_values, decode_values) = (values(&prefill), values(&decode));
+        let context = format!("prefill {prefill_values:?} decode {decode_values:?}");
+        // A rank reports zeros until its engine's first command or pass; then each pool reports
+        // its capacity.
+        for pool in [&prefill_values, &decode_values] {
+            assert!(pool.iter().any(|v| v.0 == 16), "{context}");
+            assert!(pool.iter().all(|v| v.0 == 16 || v.0 == 0), "{context}");
+        }
+        // The decode pool holds G1 blocks while it decodes.
+        assert!(
+            decode_values.iter().any(|v| v.1 > 0 && v.2 > 0),
+            "{context}"
+        );
+    }
+}

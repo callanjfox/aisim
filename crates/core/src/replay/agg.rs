@@ -107,6 +107,8 @@ where
     profile_cancel_started: bool,
     profile_canceled_requests: usize,
     profile_unsettled_requests: usize,
+    /// The policy reads the engines' gauges (`PlacementPolicy::wants_engine_gauges`).
+    engine_gauges: bool,
 }
 
 impl<PlacementPolicyImpl, Observation, Metadata>
@@ -129,7 +131,7 @@ where
         );
         let dp_size = factory.dp_size();
         let gpus_per_worker = factory.gpus_per_worker()?;
-        let engine = EngineComponent::<Observation>::new_with_factory(
+        let mut engine = EngineComponent::<Observation>::new_with_factory(
             SimulationWorkerStage::Aggregated,
             EnginePassMode::Visible,
             factory,
@@ -137,6 +139,12 @@ where
             startup_time_ms,
         )?;
         let placement = create_placement(dp_size, engine.active_topology())?;
+        // Rank gauges are tracked only for a policy that reads them. Tracking them adds
+        // no telemetry output: samples are published only with a telemetry observer installed.
+        let engine_gauges = placement.wants_engine_gauges();
+        if engine_gauges {
+            engine.enable_telemetry();
+        }
 
         // Aggregated replay has a single (decode) pool; record its GPUs/worker
         // so the report can express GPU-hours from the mocker's own parallelism.
@@ -174,6 +182,7 @@ where
             profile_canceled_requests: 0,
             profile_unsettled_requests: 0,
             encoder: None,
+            engine_gauges,
         })
     }
 
@@ -417,7 +426,14 @@ where
         Ok(())
     }
 
-    /// Admit one external request into the collector, optional router, and worker pool.
+    /// Hand the policy the engines' current gauges, when it reads them.
+    fn send_engine_gauges(&mut self) {
+        if self.engine_gauges {
+            let gauges = self.engine.telemetry_gauges_snapshot();
+            self.placement.engine_gauges(&gauges, self.now_ms);
+        }
+    }
+
     /// Admit one external request into the collector, optional router, and worker pool.
     fn assign_request(
         &mut self,
@@ -435,6 +451,7 @@ where
             request.metadata_mut().arrival_timestamp_ms = Some(arrival_time_ms);
         }
 
+        self.send_engine_gauges();
         let effects = self
             .placement
             .place(&request, metadata, session_id, self.now_ms)?;
@@ -618,6 +635,7 @@ where
                 |encoder| Observation::encode_kv_ingest(&events, encoder),
             )?;
         }
+        self.send_engine_gauges();
         let placements = self.placement.observe(events, self.now_ms)?;
         self.dispatch_placements(placements)
     }
@@ -1208,6 +1226,7 @@ where
             // Settle idle deadlines first: a completion below may release a
             // queued placement and submit it to that same idle worker.
             changed |= self.settle_internal_work(&mut consecutive_internal_steps)?;
+            self.send_engine_gauges();
             let released = self.placement.advance_clock(self.now_ms)?;
             changed |= !released.is_empty();
             self.dispatch_placements(released)?;

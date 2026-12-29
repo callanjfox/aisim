@@ -16,6 +16,7 @@ mod capture;
 pub(crate) mod components;
 pub(crate) mod core;
 mod disagg;
+pub use disagg::DECODE_POOL_WORKER_BASE;
 mod error;
 pub(crate) mod event;
 mod evidence;
