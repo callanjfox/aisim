@@ -291,6 +291,23 @@ pub trait PlacementPolicy<Request> {
         _now_ms: f64,
     ) {
     }
+    /// Whether the policy reads each engine pass's forward-pass metrics (the FPM a live
+    /// worker publishes: scheduled prefill and decode work and the pass's duration) through
+    /// [`Self::pass_metrics`]. Off by default: replay then sends nothing.
+    fn wants_pass_metrics(&self) -> bool {
+        false
+    }
+    /// One completed pass on rank `(worker_id, dp_rank)`, at its end (`now_ms`), before its outputs
+    /// are applied. Only when [`Self::wants_pass_metrics`]. In disaggregated replay the prefill
+    /// placement gets both pools' passes, decode ranks offset by `DECODE_POOL_WORKER_BASE`.
+    fn pass_metrics(
+        &mut self,
+        _worker_id: usize,
+        _dp_rank: u32,
+        _fpm: &crate::replay::ForwardPassSnapshot,
+        _now_ms: f64,
+    ) {
+    }
     fn cancel_pending(&mut self, request_id: Uuid) -> bool;
     /// Discard all request state, including tentative placement state when
     /// cancellation precedes engine dispatch.

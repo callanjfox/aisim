@@ -154,6 +154,20 @@ where
         self.0.engine_gauges(gauges, now_ms)
     }
 
+    fn wants_pass_metrics(&self) -> bool {
+        self.0.wants_pass_metrics()
+    }
+
+    fn pass_metrics(
+        &mut self,
+        worker_id: usize,
+        dp_rank: u32,
+        fpm: &crate::replay::ForwardPassSnapshot,
+        now_ms: f64,
+    ) {
+        self.0.pass_metrics(worker_id, dp_rank, fpm, now_ms)
+    }
+
     fn cancel_pending(&mut self, request_id: Uuid) -> bool {
         self.0.cancel_pending(request_id)
     }

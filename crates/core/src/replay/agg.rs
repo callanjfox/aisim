@@ -109,6 +109,8 @@ where
     profile_unsettled_requests: usize,
     /// The policy reads the engines' gauges (`PlacementPolicy::wants_engine_gauges`).
     engine_gauges: bool,
+    /// The policy reads each pass's forward-pass metrics (`PlacementPolicy::wants_pass_metrics`).
+    pass_metrics: bool,
 }
 
 impl<PlacementPolicyImpl, Observation, Metadata>
@@ -145,6 +147,7 @@ where
         if engine_gauges {
             engine.enable_telemetry();
         }
+        let pass_metrics = placement.wants_pass_metrics();
 
         // Aggregated replay has a single (decode) pool; record its GPUs/worker
         // so the report can express GPU-hours from the mocker's own parallelism.
@@ -183,6 +186,7 @@ where
             profile_unsettled_requests: 0,
             encoder: None,
             engine_gauges,
+            pass_metrics,
         })
     }
 
@@ -863,6 +867,14 @@ where
                     .unwrap_or_default(),
             )?;
             sink.record_outputs(self.now_ms, &payload.output_signals)?;
+        }
+        // The pass's metrics to the policy, when it reads them.
+        if self.pass_metrics
+            && let Some(fpm) = &payload.fpm
+            && let Some((worker_id, dp_rank)) = self.engine.rank_identity(payload.worker_idx)
+        {
+            self.placement
+                .pass_metrics(worker_id, dp_rank, fpm, self.now_ms);
         }
         if self.collect_fpm
             && let Some(fpm) = payload.fpm

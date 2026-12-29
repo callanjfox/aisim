@@ -1141,6 +1141,9 @@ where
     /// Which placements read the engines' gauges (`PlacementPolicy::wants_engine_gauges`),
     /// (prefill, decode). Either one turns on gauge tracking in both pools' engines.
     engine_gauges: (bool, bool),
+    /// The prefill placement reads each pass's forward-pass metrics
+    /// (`PlacementPolicy::wants_pass_metrics`); both pools' passes are sent to it.
+    pass_metrics: bool,
     drive_started: bool,
     drive_finalized: bool,
     profile_observers_started: bool,
@@ -1264,6 +1267,7 @@ where
             prefill_engine.enable_telemetry();
             decode_engine.enable_telemetry();
         }
+        let pass_metrics = prefill_placement.wants_pass_metrics();
 
         // Record each pool's GPUs/worker from its engine parallelism so the
         // report can express GPU-hours from the mocker's own config.
@@ -1305,6 +1309,7 @@ where
             telemetry_capture: None,
             collect_fpm: false,
             engine_gauges,
+            pass_metrics,
             drive_started: false,
             drive_finalized: false,
             profile_observers_started: false,
@@ -2720,6 +2725,35 @@ where
                 .on_completed_prefill_work(fpm.sum_prefill_tokens);
             if let Some(telemetry) = &mut self.telemetry {
                 telemetry.on_prefill_work(fpm.sum_prefill_tokens);
+            }
+        }
+        // The pass's metrics to the prefill placement, when it reads them. Prefill ranks as they
+        // are, decode ranks offset by DECODE_POOL_WORKER_BASE.
+        if self.pass_metrics
+            && let Some(fpm) = &payload.fpm
+        {
+            match payload.stage {
+                SimulationWorkerStage::Prefill => {
+                    if let Some((worker_id, dp_rank)) =
+                        self.prefill_engine.rank_identity(payload.worker_idx)
+                    {
+                        self.prefill_placement
+                            .pass_metrics(worker_id, dp_rank, fpm, self.now_ms);
+                    }
+                }
+                SimulationWorkerStage::Decode => {
+                    if let Some((worker_id, dp_rank)) =
+                        self.decode_engine.rank_identity(payload.worker_idx)
+                    {
+                        self.prefill_placement.pass_metrics(
+                            DECODE_POOL_WORKER_BASE + worker_id,
+                            dp_rank,
+                            fpm,
+                            self.now_ms,
+                        );
+                    }
+                }
+                SimulationWorkerStage::Aggregated => {}
             }
         }
         match payload.stage {
