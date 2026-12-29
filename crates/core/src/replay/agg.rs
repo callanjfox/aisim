@@ -377,6 +377,10 @@ where
         worker_idx: usize,
         kv_hint: Option<KvHintSource>,
     ) -> anyhow::Result<()> {
+        // The engine refuses a command while internal work is due, and a pass completion
+        // earlier at this timestamp can have made some due.
+        let mut steps = 0usize;
+        self.settle_internal_work(&mut steps)?;
         self.engine
             .dispatch(worker_idx, request, kv_hint, self.now_ms)
             .and_then(|()| self.placement.dispatch_committed(uuid, self.now_ms))
@@ -1474,6 +1478,8 @@ where
             };
             if tokenizing {
             } else if let Some(scheduler_id) = scheduler_id {
+                let mut steps = 0usize;
+                self.settle_internal_work(&mut steps)?;
                 let effects = self.engine.apply_command(
                     scheduler_id,
                     Command::CancelRequest {

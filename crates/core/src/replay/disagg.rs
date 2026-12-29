@@ -1638,6 +1638,9 @@ where
         kv_hint: Option<KvHintSource>,
     ) -> Result<()> {
         let (request, handoff_id) = self.flow.prepare_prefill_submission(uuid)?;
+        // The engine refuses a command while its internal work is due, and a pass that
+        // completed earlier at this instant can have made some due.
+        self.settle_before_command()?;
         let effects = match self.prefill_engine.apply_command(
             worker_idx,
             Command::SubmitHandoffPrefill {
@@ -1687,6 +1690,9 @@ where
         action: IssuedHandoffAction,
     ) -> Result<()> {
         let (request, handoff_id) = self.flow.prepare_destination_reservation(uuid)?;
+        // The engine refuses a command while its internal work is due, and a pass that
+        // completed earlier at this instant can have made some due.
+        self.settle_before_command()?;
         let effects = match self.decode_engine.apply_command(
             worker_idx,
             Command::ReserveDestination {
@@ -2040,6 +2046,9 @@ where
                         worker_idx,
                     });
                 }
+                // The engine refuses a command while its internal work is due, and a pass that
+                // completed earlier at this instant can have made some due.
+                self.settle_before_command()?;
                 let effects = self.decode_engine.apply_command(
                     worker_idx,
                     Command::ActivateDestination { handoff_id },
@@ -2087,6 +2096,9 @@ where
                         worker_idx,
                     });
                 }
+                // The engine refuses a command while its internal work is due, and a pass that
+                // completed earlier at this instant can have made some due.
+                self.settle_before_command()?;
                 let effects = self.prefill_engine.apply_command(
                     worker_idx,
                     Command::ReleaseSource { handoff_id },
@@ -2125,6 +2137,9 @@ where
                         worker_idx,
                     });
                 }
+                // The engine refuses a command while its internal work is due, and a pass that
+                // completed earlier at this instant can have made some due.
+                self.settle_before_command()?;
                 let effects = self.prefill_engine.apply_command(
                     worker_idx,
                     Command::CancelSource { handoff_id },
@@ -2151,6 +2166,9 @@ where
                         worker_idx,
                     });
                 }
+                // The engine refuses a command while its internal work is due, and a pass that
+                // completed earlier at this instant can have made some due.
+                self.settle_before_command()?;
                 let effects = self.decode_engine.apply_command(
                     worker_idx,
                     Command::CancelDestination { handoff_id },
@@ -2440,6 +2458,15 @@ where
                 next_internal_deadline_ms,
             ),
         )
+    }
+
+    /// Settle due engine-internal work of both roles before an engine command, as the
+    /// aggregated replay does before each submit (`AggRuntime::submit_to_engine`).
+    fn settle_before_command(&mut self) -> Result<()> {
+        let mut steps = 0usize;
+        let now_ms = self.now_ms;
+        settle_internal_work(now_ms, &mut steps, || self.apply_internal_work())?;
+        Ok(())
     }
 
     /// Settle due engine-internal work of both roles at the current instant.
