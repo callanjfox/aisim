@@ -53,6 +53,8 @@ Agentic results explicitly retain `functional_only` qualification.
   replay on SGLang: frontend stages, overlap-scheduler iterations, the vision
   encoder and native encoder pools.
 - [Agentic quickstart](agentic/quickstart.md): run a reproducible Weka simulation.
+- [Users from a schedule](agentic/users.md): replay tenants, tiers and sessions with a
+  fixed set of users.
 - [Dynamo integration](dynamo.md): install matching dependencies and enable Router/Planner.
 - [Python API](api/python.md) and [Rust API](api/rust.md): inputs, reports and execution contracts.
 - [Extending Replay](extending.md): internal ownership and validation requirements.
